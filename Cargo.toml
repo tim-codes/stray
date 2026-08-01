@@ -1,0 +1,19 @@
+[package]
+name = "stray"
+version = "0.1.0"
+edition = "2021"
+description = "TUI inventory of your git repos: dirty files, unpushed commits, stray branches, worktrees and stashes"
+license = "MIT"
+repository = "https://github.com/tim-codes/stray"
+keywords = ["git", "tui", "cli", "status", "worktree"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rayon = "1"
+ratatui = "0.29"
+
+[profile.release]
+lto = true
+strip = true
