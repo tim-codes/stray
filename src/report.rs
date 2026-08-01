@@ -102,6 +102,18 @@ fn print_repo(p: &Paint, repo: &Repo) {
             parts.push(format!("{} conflicts", s.conflicts));
         }
         println!("    {} {}", p.red("changes:"), parts.join(", "));
+        for e in s.entries.iter().take(15) {
+            let (x, y) = (&e.code[..1], &e.code[1..]);
+            let code = if e.code == "??" {
+                p.yellow("??")
+            } else {
+                format!("{}{}", p.green(x), p.red(y))
+            };
+            println!("      {code} {}", e.path);
+        }
+        if s.entries.len() > 15 {
+            println!("{}", p.dim(&format!("      … and {} more", s.entries.len() - 15)));
+        }
     }
 
     for b in &repo.branches {

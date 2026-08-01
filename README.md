@@ -39,6 +39,20 @@ has no stray work on it before you walk away.
 - **No remote** — a repo with commits but no remote isn't backed up anywhere
 - **Bare repos** — branches in bare repos (e.g. worktree bases) are checked too
 
+## Exploring
+
+- The repo list is a **tree** by default — parent directories (e.g. a `work/`
+  folder of repos) group their repos, collapse/expand with `h`/`l`, and show
+  aggregate counts when collapsed. `t` switches to a flat, attention-first list.
+- The detail pane shows the working tree as a `git status -sb` style file list
+  (`## main...origin/main [ahead 1]` plus ` M path` lines).
+- Press `Enter` (or `l`) on a repo to **step into the detail pane**: `j`/`k`
+  then moves between branches, expanding the selected branch to list its
+  actual unpushed commits.
+- Branches shown default to **outstanding only** (unpushed, no/gone upstream,
+  ahead/behind — the current branch is always shown); press `b` to toggle
+  listing all branches. The header shows which mode you're in ("3 of 4").
+
 ## Install
 
 ```sh
@@ -71,12 +85,17 @@ works in scripts and shell prompts.
 
 | Key | Action |
 | --- | --- |
-| `j`/`k`, arrows | select repo |
-| `f` / `Tab` | toggle all repos ↔ attention only |
-| `J`/`K`, PgUp/PgDn | scroll detail pane |
+| `j`/`k`, arrows | select repo (or branch, when the detail pane is focused) |
+| `Enter` / `l` | focus the detail pane; on a directory: expand/toggle |
+| `h` / `Esc` | back to the repo list; on an expanded directory: collapse |
+| `t` | tree view ↔ flat attention-first list |
+| `f` | toggle all repos ↔ attention only |
+| `b` | toggle all branches ↔ outstanding branches in the detail pane |
+| `Space` | collapse/expand directory |
+| `J`/`K` | scroll detail pane |
 | `g`/`G` | jump to first/last repo |
 | `r` | rescan |
-| `q` / `Esc` | quit |
+| `q` | quit (`Esc` also quits from the repo list) |
 
 ## Notes
 

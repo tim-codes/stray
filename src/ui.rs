@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::model::{Repo, RepoKind};
+use crate::model::{display_path, Branch, Repo, RepoKind};
 use crate::scan;
 
 const RED: Style = Style::new().fg(Color::Red);
@@ -18,16 +19,42 @@ const GREEN: Style = Style::new().fg(Color::Green);
 const CYAN: Style = Style::new().fg(Color::Cyan);
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
+const SEL: Style = Style::new().bg(Color::DarkGray);
+
+#[derive(PartialEq, Clone, Copy)]
+enum Focus {
+    List,
+    Detail,
+}
+
+enum RowKind {
+    Dir { path: String, collapsed: bool },
+    Repo(usize),
+}
+
+struct RowItem {
+    kind: RowKind,
+    depth: usize,
+    label: String,
+    /// Repo indices this row covers (itself, or all descendants for a dir).
+    covers: Vec<usize>,
+}
 
 struct App {
     root: PathBuf,
     depth: usize,
     repos: Vec<Repo>,
-    /// Indices into `repos` currently visible.
-    visible: Vec<usize>,
+    rows: Vec<RowItem>,
     table: TableState,
     show_all: bool,
+    tree: bool,
+    collapsed: HashSet<String>,
+    focus: Focus,
+    branch_sel: usize,
+    show_all_branches: bool,
     detail_scroll: u16,
+    /// Bring the selected branch into view on next draw.
+    scroll_to_branch: bool,
     quit: bool,
 }
 
@@ -38,50 +65,229 @@ impl App {
             root,
             depth,
             repos,
-            visible: Vec::new(),
+            rows: Vec::new(),
             table: TableState::default(),
             show_all,
+            tree: true,
+            collapsed: HashSet::new(),
+            focus: Focus::List,
+            branch_sel: 0,
+            show_all_branches: false,
             detail_scroll: 0,
+            scroll_to_branch: false,
             quit: false,
         };
-        app.refilter();
+        app.rebuild_rows();
         app
     }
 
-    fn refilter(&mut self) {
-        self.visible = self
-            .repos
+    fn visible_repo_idxs(&self) -> Vec<usize> {
+        self.repos
             .iter()
             .enumerate()
             .filter(|(_, r)| self.show_all || r.needs_attention())
             .map(|(i, _)| i)
-            .collect();
-        if self.visible.is_empty() {
+            .collect()
+    }
+
+    fn rebuild_rows(&mut self) {
+        let idxs = self.visible_repo_idxs();
+        self.rows = if self.tree {
+            let mut sorted = idxs;
+            sorted.sort_by(|&a, &b| self.repos[a].name.cmp(&self.repos[b].name));
+            let mut rows = Vec::new();
+            self.build_level(&sorted, "", 0, &mut rows);
+            rows
+        } else {
+            idxs.into_iter()
+                .map(|i| RowItem {
+                    label: self.repos[i].name.clone(),
+                    kind: RowKind::Repo(i),
+                    depth: 0,
+                    covers: vec![i],
+                })
+                .collect()
+        };
+        if self.rows.is_empty() {
             self.table.select(None);
         } else {
             let sel = self.table.selected().unwrap_or(0);
-            self.table.select(Some(sel.min(self.visible.len() - 1)));
+            self.table.select(Some(sel.min(self.rows.len() - 1)));
         }
+        self.branch_sel = 0;
         self.detail_scroll = 0;
     }
 
+    /// Emit rows for repos under `prefix` (which is "" or ends with '/').
+    fn build_level(&self, idxs: &[usize], prefix: &str, depth: usize, rows: &mut Vec<RowItem>) {
+        let mut i = 0;
+        while i < idxs.len() {
+            let name = self.repos[idxs[i]].name.as_str();
+            let rest = name.strip_prefix(prefix).unwrap_or(name);
+            let Some(pos) = rest.find('/') else {
+                rows.push(RowItem {
+                    label: if rest.is_empty() { ".".into() } else { rest.to_string() },
+                    kind: RowKind::Repo(idxs[i]),
+                    depth,
+                    covers: vec![idxs[i]],
+                });
+                i += 1;
+                continue;
+            };
+            let seg = &rest[..pos];
+            let group_prefix = format!("{prefix}{seg}/");
+            let start = i;
+            while i < idxs.len() && self.repos[idxs[i]].name.starts_with(&group_prefix) {
+                i += 1;
+            }
+            let group: Vec<usize> = idxs[start..i].to_vec();
+
+            // A lone deep repo doesn't get a collapsible dir — show its path flat.
+            if group.len() == 1 {
+                rows.push(RowItem {
+                    label: rest.to_string(),
+                    kind: RowKind::Repo(group[0]),
+                    depth,
+                    covers: group,
+                });
+                continue;
+            }
+
+            // Merge chains of single-child dirs into one node (a/b/c style).
+            let mut label = seg.to_string();
+            let mut cur_prefix = group_prefix;
+            loop {
+                let terminator = group
+                    .iter()
+                    .any(|&g| self.repos[g].name.len() + 1 == cur_prefix.len());
+                if terminator {
+                    break;
+                }
+                let mut segs: Vec<&str> = group
+                    .iter()
+                    .map(|&g| {
+                        let r = self.repos[g].name.strip_prefix(&cur_prefix).unwrap_or("");
+                        r.split('/').next().unwrap_or(r)
+                    })
+                    .collect();
+                segs.dedup();
+                let [only] = segs.as_slice() else { break };
+                label = format!("{label}/{only}");
+                cur_prefix = format!("{cur_prefix}{only}/");
+            }
+
+            let dir_path = cur_prefix.trim_end_matches('/').to_string();
+            let collapsed = self.collapsed.contains(&dir_path);
+            rows.push(RowItem {
+                label,
+                kind: RowKind::Dir {
+                    path: dir_path,
+                    collapsed,
+                },
+                depth,
+                covers: group.clone(),
+            });
+            if !collapsed {
+                self.build_level(&group, &cur_prefix, depth + 1, rows);
+            }
+        }
+    }
+
+    fn selected_row(&self) -> Option<&RowItem> {
+        self.rows.get(self.table.selected()?)
+    }
+
     fn selected_repo(&self) -> Option<&Repo> {
-        self.table
-            .selected()
-            .and_then(|i| self.visible.get(i))
-            .map(|&i| &self.repos[i])
+        match self.selected_row()?.kind {
+            RowKind::Repo(i) => Some(&self.repos[i]),
+            RowKind::Dir { .. } => None,
+        }
     }
 
     fn move_sel(&mut self, delta: isize) {
-        if self.visible.is_empty() {
+        if self.rows.is_empty() {
             return;
         }
         let cur = self.table.selected().unwrap_or(0) as isize;
-        let next = (cur + delta).clamp(0, self.visible.len() as isize - 1);
+        let next = (cur + delta).clamp(0, self.rows.len() as isize - 1);
         if next != cur {
             self.table.select(Some(next as usize));
+            self.branch_sel = 0;
             self.detail_scroll = 0;
         }
+    }
+
+    fn toggle_dir(&mut self, expand_only: bool) {
+        let Some(row) = self.selected_row() else { return };
+        let RowKind::Dir { path, collapsed } = &row.kind else {
+            return;
+        };
+        let path = path.clone();
+        if *collapsed {
+            self.collapsed.remove(&path);
+        } else if !expand_only {
+            self.collapsed.insert(path);
+        }
+        let keep = self.table.selected();
+        self.rebuild_rows();
+        if let Some(k) = keep {
+            self.table.select(Some(k.min(self.rows.len().saturating_sub(1))));
+        }
+    }
+
+    /// `h` in the list: collapse the selected dir, else jump to the parent dir row.
+    fn collapse_or_parent(&mut self) {
+        let Some(sel) = self.table.selected() else { return };
+        if let Some(row) = self.rows.get(sel) {
+            if let RowKind::Dir { collapsed: false, .. } = row.kind {
+                self.toggle_dir(false);
+                return;
+            }
+            let depth = row.depth;
+            if depth == 0 {
+                return;
+            }
+            for i in (0..sel).rev() {
+                if self.rows[i].depth < depth {
+                    self.table.select(Some(i));
+                    self.branch_sel = 0;
+                    self.detail_scroll = 0;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn toggle_tree(&mut self) {
+        let keep = match self.selected_row().map(|r| &r.kind) {
+            Some(RowKind::Repo(i)) => Some(*i),
+            _ => None,
+        };
+        self.tree = !self.tree;
+        self.rebuild_rows();
+        if let Some(repo_idx) = keep {
+            if let Some(pos) = self.rows.iter().position(|r| matches!(r.kind, RowKind::Repo(i) if i == repo_idx)) {
+                self.table.select(Some(pos));
+            }
+        }
+    }
+
+    fn displayed_branches<'a>(&self, repo: &'a Repo) -> Vec<&'a Branch> {
+        repo.branches
+            .iter()
+            .filter(|b| self.show_all_branches || b.outstanding() || b.is_head)
+            .collect()
+    }
+
+    fn move_branch(&mut self, delta: isize) {
+        let Some(repo) = self.selected_repo() else { return };
+        let n = self.displayed_branches(repo).len();
+        if n == 0 {
+            return;
+        }
+        let next = (self.branch_sel as isize + delta).clamp(0, n as isize - 1);
+        self.branch_sel = next as usize;
+        self.scroll_to_branch = true;
     }
 
     fn rescan(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
@@ -95,7 +301,7 @@ impl App {
             );
         })?;
         self.repos = scan::inventory(&self.root, self.depth);
-        self.refilter();
+        self.rebuild_rows();
         Ok(())
     }
 }
@@ -119,25 +325,78 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
         if key.kind != KeyEventKind::Press {
             continue;
         }
+        // Global keys
         match (key.code, key.modifiers) {
-            (KeyCode::Char('q') | KeyCode::Esc, _) => app.quit = true,
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => app.quit = true,
-            (KeyCode::Down | KeyCode::Char('j'), _) => app.move_sel(1),
-            (KeyCode::Up | KeyCode::Char('k'), _) => app.move_sel(-1),
-            (KeyCode::Char('g') | KeyCode::Home, _) => app.move_sel(isize::MIN / 2),
-            (KeyCode::Char('G') | KeyCode::End, _) => app.move_sel(isize::MAX / 2),
-            (KeyCode::Char('f') | KeyCode::Tab, _) => {
+            (KeyCode::Char('q'), _) => {
+                app.quit = true;
+                continue;
+            }
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                app.quit = true;
+                continue;
+            }
+            (KeyCode::Char('J'), _) => {
+                app.detail_scroll = app.detail_scroll.saturating_add(4);
+                continue;
+            }
+            (KeyCode::Char('K'), _) => {
+                app.detail_scroll = app.detail_scroll.saturating_sub(4);
+                continue;
+            }
+            (KeyCode::Char('b'), _) => {
+                app.show_all_branches = !app.show_all_branches;
+                app.branch_sel = 0;
+                app.scroll_to_branch = app.focus == Focus::Detail;
+                continue;
+            }
+            (KeyCode::Char('r'), _) => {
+                app.rescan(terminal)?;
+                continue;
+            }
+            (KeyCode::Char('f'), _) => {
                 app.show_all = !app.show_all;
-                app.refilter();
+                app.rebuild_rows();
+                continue;
             }
-            (KeyCode::Char('J') | KeyCode::PageDown, _) => {
-                app.detail_scroll = app.detail_scroll.saturating_add(4)
-            }
-            (KeyCode::Char('K') | KeyCode::PageUp, _) => {
-                app.detail_scroll = app.detail_scroll.saturating_sub(4)
-            }
-            (KeyCode::Char('r'), _) => app.rescan(terminal)?,
             _ => {}
+        }
+        match app.focus {
+            Focus::List => match key.code {
+                KeyCode::Esc => app.quit = true,
+                KeyCode::Down | KeyCode::Char('j') => app.move_sel(1),
+                KeyCode::Up | KeyCode::Char('k') => app.move_sel(-1),
+                KeyCode::Char('g') | KeyCode::Home => app.move_sel(isize::MIN / 2),
+                KeyCode::Char('G') | KeyCode::End => app.move_sel(isize::MAX / 2),
+                KeyCode::Char('t') => app.toggle_tree(),
+                KeyCode::Char(' ') => app.toggle_dir(false),
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                    match app.selected_row().map(|r| &r.kind) {
+                        Some(RowKind::Dir { collapsed, .. }) => {
+                            let expand_only = key.code != KeyCode::Enter;
+                            let _ = collapsed;
+                            app.toggle_dir(expand_only);
+                        }
+                        Some(RowKind::Repo(_)) => {
+                            app.focus = Focus::Detail;
+                            app.branch_sel = 0;
+                            app.scroll_to_branch = true;
+                        }
+                        None => {}
+                    }
+                }
+                KeyCode::Left | KeyCode::Char('h') => app.collapse_or_parent(),
+                _ => {}
+            },
+            Focus::Detail => match key.code {
+                KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace => {
+                    app.focus = Focus::List;
+                }
+                KeyCode::Down | KeyCode::Char('j') => app.move_branch(1),
+                KeyCode::Up | KeyCode::Char('k') => app.move_branch(-1),
+                KeyCode::PageDown => app.detail_scroll = app.detail_scroll.saturating_add(4),
+                KeyCode::PageUp => app.detail_scroll = app.detail_scroll.saturating_sub(4),
+                _ => {}
+            },
         }
     }
     Ok(())
@@ -158,7 +417,10 @@ fn draw(f: &mut Frame, app: &mut App) {
     draw_list(f, app, left);
     draw_detail(f, app, right);
 
-    let keys = "j/k select · f all/attention · J/K scroll · r rescan · q quit";
+    let keys = match app.focus {
+        Focus::List => "j/k move · h/l collapse/expand · enter detail · t tree/flat · f filter · b branches · J/K scroll · r rescan · q quit",
+        Focus::Detail => "j/k branch · b all/outstanding branches · J/K scroll · h/esc back · q quit",
+    };
     f.render_widget(Paragraph::new(keys).style(DIM), footer);
 }
 
@@ -171,7 +433,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     };
     let line = Line::from(vec![
         Span::styled(" stray ", BOLD.fg(Color::Magenta)),
-        Span::styled(app.root.display().to_string(), DIM),
+        Span::styled(display_path(&app.root), DIM),
         Span::raw(format!("  {} repos ·", app.repos.len())),
         status,
         Span::styled(
@@ -194,39 +456,93 @@ fn count_span(prefix: &str, n: usize, style: Style) -> Span<'static> {
     }
 }
 
+fn repo_status_spans(r: &Repo) -> Vec<Span<'static>> {
+    let mut status = vec![
+        count_span("●", r.status.staged, RED),
+        count_span("✚", r.status.unstaged, RED),
+        count_span("?", r.status.untracked, YELLOW),
+        count_span("✖", r.status.conflicts, RED),
+        count_span("↑", r.unpushed_total(), YELLOW),
+        count_span("≡", r.stashes, YELLOW),
+        count_span("⌂", r.worktree_dirty(), RED),
+    ];
+    if r.no_remote() {
+        status.push(Span::styled("no-remote ", RED));
+    }
+    if !r.errors.is_empty() {
+        status.push(Span::styled("err ", RED));
+    }
+    if !r.needs_attention() {
+        status = vec![Span::styled("✓", GREEN)];
+    }
+    status
+}
+
+fn dir_status_spans(repos: &[Repo], covers: &[usize]) -> Vec<Span<'static>> {
+    let (mut dirty, mut unpushed, mut stash, mut wt) = (0, 0, 0, 0);
+    let mut attention = 0;
+    for &i in covers {
+        let r = &repos[i];
+        dirty += r.dirty();
+        unpushed += r.unpushed_total();
+        stash += r.stashes;
+        wt += r.worktree_dirty();
+        if r.needs_attention() {
+            attention += 1;
+        }
+    }
+    let mut spans = vec![Span::styled(format!("{} repos ", covers.len()), DIM)];
+    if attention == 0 {
+        spans.push(Span::styled("✓", GREEN));
+    } else {
+        spans.push(count_span("Δ", dirty, RED));
+        spans.push(count_span("↑", unpushed, YELLOW));
+        spans.push(count_span("≡", stash, YELLOW));
+        spans.push(count_span("⌂", wt, RED));
+    }
+    spans
+}
+
 fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     let rows: Vec<Row> = app
-        .visible
+        .rows
         .iter()
-        .map(|&i| {
-            let r = &app.repos[i];
-            let mut status = vec![
-                count_span("●", r.status.staged, RED),
-                count_span("✚", r.status.unstaged, RED),
-                count_span("?", r.status.untracked, YELLOW),
-                count_span("✖", r.status.conflicts, RED),
-                count_span("↑", r.unpushed_total(), YELLOW),
-                count_span("≡", r.stashes, YELLOW),
-                count_span("⌂", r.worktree_dirty(), RED),
-            ];
-            if r.no_remote() {
-                status.push(Span::styled("no-remote ", RED));
+        .map(|row| {
+            let indent = "  ".repeat(row.depth);
+            match &row.kind {
+                RowKind::Dir { collapsed, .. } => {
+                    let arrow = if *collapsed { "▸" } else { "▾" };
+                    Row::new(vec![
+                        Cell::from(Line::from(vec![
+                            Span::raw(indent),
+                            Span::styled(format!("{arrow} {}/", row.label), BOLD.fg(Color::Blue)),
+                        ])),
+                        Cell::from(""),
+                        Cell::from(Line::from(dir_status_spans(&app.repos, &row.covers))),
+                    ])
+                }
+                RowKind::Repo(i) => {
+                    let r = &app.repos[*i];
+                    let name_style = if r.needs_attention() { BOLD } else { DIM };
+                    Row::new(vec![
+                        Cell::from(Line::from(vec![
+                            Span::raw(indent),
+                            Span::styled(row.label.clone(), name_style),
+                        ])),
+                        Cell::from(Span::styled(r.head.clone(), CYAN)),
+                        Cell::from(Line::from(repo_status_spans(r))),
+                    ])
+                }
             }
-            if !r.errors.is_empty() {
-                status.push(Span::styled("err ", RED));
-            }
-            if !r.needs_attention() {
-                status = vec![Span::styled("✓", GREEN)];
-            }
-            let name_style = if r.needs_attention() { BOLD } else { DIM };
-            Row::new(vec![
-                Cell::from(Span::styled(r.name.clone(), name_style)),
-                Cell::from(Span::styled(r.head.clone(), CYAN)),
-                Cell::from(Line::from(status)),
-            ])
         })
         .collect();
 
+    let border_style = if app.focus == Focus::List {
+        Style::new().fg(Color::Magenta)
+    } else {
+        DIM
+    };
+    let title = if app.tree { " repos (tree) " } else { " repos " };
     let table = Table::new(
         rows,
         [
@@ -236,32 +552,118 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
         ],
     )
     .header(Row::new(vec!["repo", "branch", "status"]).style(DIM.add_modifier(Modifier::BOLD)))
-    .row_highlight_style(Style::new().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
+    .row_highlight_style(SEL.add_modifier(Modifier::BOLD))
     .highlight_symbol("▶ ")
-    .block(Block::default().borders(Borders::ALL).title(" repos "));
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(border_style)
+            .title(title),
+    );
 
     f.render_stateful_widget(table, area, &mut app.table);
 }
 
-fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
-    let block = Block::default().borders(Borders::ALL).title(" detail ");
-    let Some(repo) = app.selected_repo() else {
-        f.render_widget(
-            Paragraph::new("nothing to show — press f to show all repos").block(block),
-            area,
-        );
-        return;
+fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
+    let focused = app.focus == Focus::Detail;
+    let border_style = if focused {
+        Style::new().fg(Color::Magenta)
+    } else {
+        DIM
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(" detail ");
+
+    let (lines, branch_range) = match app.selected_row() {
+        Some(row) => match row.kind {
+            RowKind::Repo(i) => detail_lines(
+                &app.repos[i],
+                app.branch_sel,
+                app.show_all_branches,
+                focused,
+                &app.displayed_branches(&app.repos[i])
+                    .iter()
+                    .map(|b| b.name.clone())
+                    .collect::<Vec<_>>(),
+            ),
+            RowKind::Dir { .. } => (dir_lines(&app.repos, &row.covers), None),
+        },
+        None => (
+            vec![Line::from("nothing to show — press f to show all repos")],
+            None,
+        ),
     };
 
+    // Keep the selected branch visible when stepping with j/k.
+    let inner_height = area.height.saturating_sub(2) as usize;
+    if app.scroll_to_branch {
+        if let Some((start, end)) = branch_range {
+            let scroll = app.detail_scroll as usize;
+            if start < scroll {
+                app.detail_scroll = start as u16;
+            } else if end >= scroll + inner_height {
+                app.detail_scroll = (end + 1 - inner_height) as u16;
+            }
+        }
+        app.scroll_to_branch = false;
+    }
+    let max_scroll = lines.len().saturating_sub(inner_height.max(1)) as u16;
+    app.detail_scroll = app.detail_scroll.min(max_scroll);
+
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false })
+            .scroll((app.detail_scroll, 0)),
+        area,
+    );
+}
+
+fn dir_lines(repos: &[Repo], covers: &[usize]) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(Span::styled(
+        format!("{} repos in this directory", covers.len()),
+        BOLD,
+    ))];
+    lines.push(Line::raw(""));
+    for &i in covers {
+        let r = &repos[i];
+        let style = if r.needs_attention() { Style::new() } else { DIM };
+        let mut spans = vec![
+            Span::styled(
+                if r.needs_attention() { "! " } else { "✓ " },
+                if r.needs_attention() { RED } else { GREEN },
+            ),
+            Span::styled(r.name.clone(), style.add_modifier(Modifier::BOLD)),
+            Span::raw("  "),
+        ];
+        spans.push(Span::styled(r.summary(), DIM));
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+/// Build the detail pane lines for a repo. Returns the lines plus the
+/// (start, end) line range of the selected branch, for scroll-into-view.
+fn detail_lines(
+    repo: &Repo,
+    branch_sel: usize,
+    show_all_branches: bool,
+    focused: bool,
+    displayed: &[String],
+) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
     let mut lines: Vec<Line> = Vec::new();
+    let mut branch_range: Option<(usize, usize)> = None;
+
     lines.push(Line::from(vec![
-        Span::styled(crate::model::display_path(&repo.root), BOLD),
+        Span::styled(display_path(&repo.root), BOLD),
         Span::styled(
             match &repo.kind {
                 RepoKind::Bare => "  (bare)".to_string(),
                 RepoKind::Submodule => "  (submodule)".to_string(),
                 RepoKind::OrphanWorktree { main } => {
-                    format!("  (worktree of {})", crate::model::display_path(main))
+                    format!("  (worktree of {})", display_path(main))
                 }
                 RepoKind::Normal => String::new(),
             },
@@ -269,20 +671,26 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
         ),
     ]));
 
-    let mut head_line = vec![
-        Span::raw("HEAD: "),
-        Span::styled(repo.head.clone(), CYAN.add_modifier(Modifier::BOLD)),
-    ];
+    // "## main...origin/main [ahead 1]" — gs-style summary line
+    let mut head_line = vec![Span::styled("## ".to_string(), DIM)];
+    head_line.push(Span::styled(
+        repo.head.clone(),
+        CYAN.add_modifier(Modifier::BOLD),
+    ));
     if repo.detached {
         head_line.push(Span::styled(" (detached!)", RED));
     }
     if let Some(up) = &repo.upstream {
-        head_line.push(Span::styled(format!(" → {up}"), DIM));
-        if repo.ahead > 0 || repo.behind > 0 {
-            head_line.push(Span::styled(
-                format!(" ↑{} ↓{}", repo.ahead, repo.behind),
-                YELLOW,
-            ));
+        head_line.push(Span::styled(format!("...{up}"), DIM));
+        let mut ab = Vec::new();
+        if repo.ahead > 0 {
+            ab.push(format!("ahead {}", repo.ahead));
+        }
+        if repo.behind > 0 {
+            ab.push(format!("behind {}", repo.behind));
+        }
+        if !ab.is_empty() {
+            head_line.push(Span::styled(format!(" [{}]", ab.join(", ")), YELLOW));
         }
     } else if !matches!(repo.kind, RepoKind::Bare) {
         head_line.push(Span::styled(" (no upstream)", YELLOW));
@@ -296,35 +704,42 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
     }
     lines.push(Line::raw(""));
 
-    // Working tree
+    // Working tree files, git status -s style
     let s = &repo.status;
-    lines.push(Line::from(Span::styled("Working tree", BOLD)));
+    let mut wt_header = vec![Span::styled("Working tree", BOLD)];
+    if s.total() > 0 {
+        let mut parts = Vec::new();
+        if s.staged > 0 {
+            parts.push(format!("{} staged", s.staged));
+        }
+        if s.unstaged > 0 {
+            parts.push(format!("{} modified", s.unstaged));
+        }
+        if s.untracked > 0 {
+            parts.push(format!("{} untracked", s.untracked));
+        }
+        if s.conflicts > 0 {
+            parts.push(format!("{} conflicts", s.conflicts));
+        }
+        wt_header.push(Span::styled(format!("  ({})", parts.join(", ")), DIM));
+    }
+    lines.push(Line::from(wt_header));
     if s.total() == 0 {
         lines.push(Line::from(Span::styled("  clean", GREEN)));
     } else {
-        if s.staged > 0 {
-            lines.push(Line::from(Span::styled(
-                format!("  ● {} staged", s.staged),
-                RED,
-            )));
-        }
-        if s.unstaged > 0 {
-            lines.push(Line::from(Span::styled(
-                format!("  ✚ {} modified (unstaged)", s.unstaged),
-                RED,
-            )));
-        }
-        if s.untracked > 0 {
-            lines.push(Line::from(Span::styled(
-                format!("  ? {} untracked", s.untracked),
-                YELLOW,
-            )));
-        }
-        if s.conflicts > 0 {
-            lines.push(Line::from(Span::styled(
-                format!("  ✖ {} conflicts", s.conflicts),
-                RED,
-            )));
+        for e in &s.entries {
+            let mut spans = vec![Span::raw("  ")];
+            if e.code == "??" {
+                spans.push(Span::styled("??", YELLOW));
+            } else if s.conflicts > 0 && e.code.contains('U') {
+                spans.push(Span::styled(e.code.clone(), RED.add_modifier(Modifier::BOLD)));
+            } else {
+                spans.push(Span::styled(e.code[..1].to_string(), GREEN));
+                spans.push(Span::styled(e.code[1..].to_string(), RED));
+            }
+            spans.push(Span::raw(" "));
+            spans.push(Span::raw(e.path.clone()));
+            lines.push(Line::from(spans));
         }
     }
     if repo.stashes > 0 {
@@ -337,13 +752,35 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
 
     // Branches
     if !repo.branches.is_empty() {
-        lines.push(Line::from(Span::styled("Branches", BOLD)));
-        for b in &repo.branches {
+        let shown = displayed.len();
+        let total = repo.branches.len();
+        let mut header = vec![Span::styled("Branches", BOLD)];
+        if show_all_branches {
+            header.push(Span::styled(format!("  (all {total})"), DIM));
+        } else if shown < total {
+            header.push(Span::styled(
+                format!("  (outstanding — {shown} of {total}, b for all)"),
+                DIM,
+            ));
+        }
+        lines.push(Line::from(header));
+
+        let branch_by_name = |n: &str| repo.branches.iter().find(|b| b.name == n);
+        for (bi, bname) in displayed.iter().enumerate() {
+            let Some(b) = branch_by_name(bname) else { continue };
+            let selected = focused && bi == branch_sel;
+            let start = lines.len();
+
             let mut spans = vec![
-                Span::raw(if b.is_head { "  * " } else { "    " }),
+                Span::raw(if selected { " ▶" } else { "  " }),
+                Span::raw(if b.is_head { "* " } else { "  " }),
                 Span::styled(
                     format!("{:<24}", b.name),
-                    if b.is_head { CYAN.add_modifier(Modifier::BOLD) } else { Style::new() },
+                    if b.is_head {
+                        CYAN.add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new()
+                    },
                 ),
             ];
             match (&b.upstream, b.gone) {
@@ -361,13 +798,48 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
                 ));
             }
             spans.push(Span::styled(format!("({})", b.age), DIM));
-            lines.push(Line::from(spans));
-            if b.unpushed > 0 && !b.subject.is_empty() {
+            let line = Line::from(spans);
+            lines.push(if selected { line.style(SEL) } else { line });
+
+            if selected {
+                // Expanded view of the selected branch: its unpushed commits.
+                if b.commits.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "      nothing unpushed on this branch",
+                        GREEN,
+                    )));
+                } else {
+                    for c in &b.commits {
+                        let (sha, subject) = c.split_once(' ').unwrap_or((c.as_str(), ""));
+                        lines.push(Line::from(vec![
+                            Span::raw("      "),
+                            Span::styled(sha.to_string(), YELLOW),
+                            Span::raw(" "),
+                            Span::raw(subject.to_string()),
+                        ]));
+                    }
+                    if b.unpushed > b.commits.len() {
+                        lines.push(Line::from(Span::styled(
+                            format!("      … and {} more", b.unpushed - b.commits.len()),
+                            DIM,
+                        )));
+                    }
+                }
+            } else if b.unpushed > 0 && !b.subject.is_empty() {
                 lines.push(Line::from(Span::styled(
                     format!("      └ {}", b.subject),
                     DIM,
                 )));
             }
+            if selected {
+                branch_range = Some((start, lines.len() - 1));
+            }
+        }
+        if displayed.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("  all {} branches synced (b to show)", repo.branches.len()),
+                GREEN,
+            )));
         }
         lines.push(Line::raw(""));
     }
@@ -379,7 +851,7 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
             let branch = w.branch.clone().unwrap_or_else(|| "detached".to_string());
             let mut spans = vec![
                 Span::raw("  "),
-                Span::styled(crate::model::display_path(&w.path), Style::new()),
+                Span::styled(display_path(&w.path), Style::new()),
                 Span::styled(format!(" [{branch}]"), CYAN),
             ];
             if w.is_main {
@@ -409,11 +881,5 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false })
-            .scroll((app.detail_scroll, 0)),
-        area,
-    );
+    (lines, branch_range)
 }

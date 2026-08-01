@@ -21,12 +21,21 @@ pub enum RepoKind {
     OrphanWorktree { main: PathBuf },
 }
 
+/// One changed path, `git status -s` style: a 2-char XY code plus path
+/// (renames render as "old -> new").
+#[derive(Debug, Clone)]
+pub struct FileEntry {
+    pub code: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StatusCounts {
     pub staged: usize,
     pub unstaged: usize,
     pub untracked: usize,
     pub conflicts: usize,
+    pub entries: Vec<FileEntry>,
 }
 
 impl StatusCounts {
@@ -47,11 +56,23 @@ pub struct Branch {
     /// Commits on this branch that exist on no remote ref at all.
     pub unpushed: usize,
     pub unpushed_capped: bool,
+    /// The unpushed commits themselves ("abc1234 subject"), newest first, capped.
+    pub commits: Vec<String>,
+    pub committer_unix: i64,
     pub age: String,
     pub subject: String,
 }
 
 impl Branch {
+    /// Branch has work not safely on a remote, or is out of sync with it.
+    pub fn outstanding(&self) -> bool {
+        self.unpushed > 0
+            || self.upstream.is_none()
+            || self.gone
+            || self.ahead > 0
+            || self.behind > 0
+    }
+
     pub fn unpushed_display(&self) -> String {
         if self.unpushed_capped {
             format!("{}+", self.unpushed)

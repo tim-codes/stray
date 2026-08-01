@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::model::{Branch, Repo, RepoKind, StatusCounts, Worktree};
+use crate::model::{Branch, FileEntry, Repo, RepoKind, StatusCounts, Worktree};
 use crate::scan::Found;
 
 const UNPUSHED_CAP: usize = 1000;
+const ENTRY_CAP: usize = 1000;
+const COMMIT_LIST_CAP: usize = 20;
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
@@ -64,13 +66,35 @@ fn parse_status(text: &str) -> (StatusCounts, HeadInfo) {
             if xy.get(1).is_some_and(|c| *c != '.') {
                 counts.unstaged += 1;
             }
+            let code: String = xy.iter().map(|c| if *c == '.' { ' ' } else { *c }).collect();
+            let path = if line.starts_with("1 ") {
+                line.splitn(9, ' ').nth(8).unwrap_or("").to_string()
+            } else {
+                // "2" (rename): "<path>\t<origPath>" — show old -> new
+                let p = line.splitn(10, ' ').nth(9).unwrap_or("");
+                match p.split_once('\t') {
+                    Some((new, orig)) => format!("{orig} -> {new}"),
+                    None => p.to_string(),
+                }
+            };
+            push_entry(&mut counts, code, path);
         } else if line.starts_with("u ") {
             counts.conflicts += 1;
-        } else if line.starts_with("? ") {
+            let code: String = line.chars().skip(2).take(2).collect();
+            let path = line.splitn(11, ' ').nth(10).unwrap_or("").to_string();
+            push_entry(&mut counts, code, path);
+        } else if let Some(path) = line.strip_prefix("? ") {
             counts.untracked += 1;
+            push_entry(&mut counts, "??".to_string(), path.to_string());
         }
     }
     (counts, info)
+}
+
+fn push_entry(counts: &mut StatusCounts, code: String, path: String) {
+    if counts.entries.len() < ENTRY_CAP {
+        counts.entries.push(FileEntry { code, path });
+    }
 }
 
 fn status_counts(dir: &Path) -> Result<(StatusCounts, HeadInfo), String> {
@@ -101,7 +125,7 @@ fn branches(dir: &Path, head: &str, has_remote: bool, errors: &mut Vec<String>) 
         &[
             "for-each-ref",
             "refs/heads",
-            "--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)\t%(committerdate:relative)\t%(contents:subject)",
+            "--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)\t%(committerdate:unix)\t%(committerdate:relative)\t%(contents:subject)",
         ],
     ) {
         Ok(o) => o,
@@ -112,13 +136,14 @@ fn branches(dir: &Path, head: &str, has_remote: bool, errors: &mut Vec<String>) 
     };
     let mut result = Vec::new();
     for line in out.lines() {
-        let mut parts = line.splitn(5, '\t');
+        let mut parts = line.splitn(6, '\t');
         let name = parts.next().unwrap_or("").to_string();
         if name.is_empty() {
             continue;
         }
         let upstream = parts.next().unwrap_or("").to_string();
         let track = parts.next().unwrap_or("");
+        let committer_unix: i64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
         let age = parts.next().unwrap_or("").to_string();
         let subject = parts.next().unwrap_or("").to_string();
         let (ahead, behind, gone) = parse_track(track);
@@ -147,6 +172,20 @@ fn branches(dir: &Path, head: &str, has_remote: bool, errors: &mut Vec<String>) 
             }
         };
 
+        // The unpushed commits themselves, for the branch detail view.
+        let mut commits = Vec::new();
+        if unpushed > 0 {
+            let n = format!("-n{COMMIT_LIST_CAP}");
+            let mut args = vec!["log", "--format=%h %s", n.as_str(), refname.as_str()];
+            if has_remote {
+                args.push("--not");
+                args.push("--remotes");
+            }
+            if let Ok(o) = git(dir, &args) {
+                commits = o.lines().map(str::to_string).collect();
+            }
+        }
+
         result.push(Branch {
             is_head: name == head,
             name,
@@ -156,10 +195,20 @@ fn branches(dir: &Path, head: &str, has_remote: bool, errors: &mut Vec<String>) 
             behind,
             unpushed,
             unpushed_capped: capped,
+            commits,
+            committer_unix,
             age,
             subject,
         });
     }
+    // HEAD first, then branches with outstanding work, newest activity first.
+    result.sort_by_key(|b| {
+        (
+            std::cmp::Reverse(b.is_head),
+            std::cmp::Reverse(b.outstanding()),
+            std::cmp::Reverse(b.committer_unix),
+        )
+    });
     result
 }
 
