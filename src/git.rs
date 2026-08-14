@@ -338,6 +338,7 @@ pub fn collect(found: &Found, scan_root: &Path) -> Repo {
         branches: Vec::new(),
         worktrees: Vec::new(),
         errors: Vec::new(),
+        ignored: false,
     };
 
     let bare = kind == RepoKind::Bare;

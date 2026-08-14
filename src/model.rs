@@ -109,6 +109,8 @@ pub struct Repo {
     pub branches: Vec<Branch>,
     pub worktrees: Vec<Worktree>,
     pub errors: Vec<String>,
+    /// Matched by a ~/.strayignore entry; hidden unless toggled visible.
+    pub ignored: bool,
 }
 
 impl Repo {
@@ -210,6 +212,7 @@ mod tests {
             branches: Vec::new(),
             worktrees: Vec::new(),
             errors: Vec::new(),
+            ignored: false,
         }
     }
 

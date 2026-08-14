@@ -37,7 +37,8 @@ pub fn print(root: &Path, repos: &[Repo], show_all: bool) -> bool {
     let p = Paint {
         on: std::io::stdout().is_terminal(),
     };
-    let attention: Vec<&Repo> = repos.iter().filter(|r| r.needs_attention()).collect();
+    let repos: Vec<&Repo> = repos.iter().filter(|r| !r.ignored).collect();
+    let attention: Vec<&&Repo> = repos.iter().filter(|r| r.needs_attention()).collect();
     let clean = repos.len() - attention.len();
 
     println!(
@@ -52,7 +53,8 @@ pub fn print(root: &Path, repos: &[Repo], show_all: bool) -> bool {
     );
     println!();
 
-    for repo in repos {
+    let has_attention = !attention.is_empty();
+    for repo in &repos {
         if !repo.needs_attention() && !show_all {
             continue;
         }
@@ -65,7 +67,7 @@ pub fn print(root: &Path, repos: &[Repo], show_all: bool) -> bool {
             p.dim(&format!("… and {clean} clean repos (--all to list)"))
         );
     }
-    !attention.is_empty()
+    has_attention
 }
 
 fn print_repo(p: &Paint, repo: &Repo) {

@@ -70,7 +70,18 @@ stray ~/dev      # scan a specific directory
 stray --plain    # non-interactive report (also used when stdout isn't a TTY)
 stray --plain --all   # include clean repos in the report
 stray --depth 4  # limit how deep to look for repos (default 8)
+stray --ignore exxo/picnic-bkp    # add a path to ~/.strayignore
+stray --unignore exxo/picnic-bkp  # remove it again
 ```
+
+## Ignoring repos
+
+`~/.strayignore` holds one path per line (`#` for comments). An entry hides a
+repo when it equals — or is a parent directory of — the repo's absolute path
+(entries starting with `/` or `~`) or its path relative to the scan root.
+Manage it with `--ignore`/`--unignore`, by pressing `i` on a repo or
+directory in the TUI, or by editing the file. Ignored repos are excluded
+from counts and the plain report; press `I` in the TUI to reveal them.
 
 Set `STRAY_ROOT` so plain `stray` always checks your code directory:
 
@@ -92,13 +103,18 @@ works in scripts and shell prompts.
 | `Enter` / `l` | focus the detail pane; on a directory: expand/toggle; on a file: diff preview |
 | `h` / `Esc` | back out (diff → detail → repo list); on an expanded directory: collapse |
 | `t` | tree view ↔ flat attention-first list |
+| `z` | collapse/expand all directories |
 | `f` | toggle all repos ↔ attention only |
+| `p` | toggle the inline diff preview (detail pane) / prev file (diff view) |
+| `n` | next file's diff (diff view) |
+| `i` | ignore/un-ignore the selected repo or directory (writes `~/.strayignore`) |
+| `I` | show/hide ignored repos |
 | `b` | toggle all branches ↔ outstanding branches in the detail pane |
 | `Space` | collapse/expand directory |
 | `J`/`K` | scroll detail pane |
 | `g`/`G` | jump to first/last repo |
 | `r` | rescan |
-| `q` | quit (`Esc` also quits from the repo list) |
+| `Ctrl-C` | quit (`Esc` also quits from the repo list) |
 
 ## Notes
 

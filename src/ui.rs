@@ -10,9 +10,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::git;
 use crate::model::{display_path, Branch, Repo, RepoKind};
 use crate::scan;
+use crate::{git, ignore};
 
 const RED: Style = Style::new().fg(Color::Red);
 const YELLOW: Style = Style::new().fg(Color::Yellow);
@@ -64,6 +64,7 @@ struct App {
     rows: Vec<RowItem>,
     table: TableState,
     show_all: bool,
+    show_ignored: bool,
     tree: bool,
     collapsed: HashSet<String>,
     focus: Focus,
@@ -84,7 +85,7 @@ struct App {
 
 impl App {
     fn new(root: PathBuf, depth: usize, repos: Vec<Repo>) -> Self {
-        let show_all = !repos.iter().any(|r| r.needs_attention());
+        let show_all = !repos.iter().any(|r| !r.ignored && r.needs_attention());
         let mut app = App {
             root,
             depth,
@@ -92,6 +93,7 @@ impl App {
             rows: Vec::new(),
             table: TableState::default(),
             show_all,
+            show_ignored: false,
             tree: true,
             collapsed: HashSet::new(),
             focus: Focus::List,
@@ -115,9 +117,38 @@ impl App {
         self.repos
             .iter()
             .enumerate()
+            .filter(|(_, r)| !r.ignored || self.show_ignored)
             .filter(|(_, r)| self.show_all || r.needs_attention())
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// `i` in the list: toggle the selected repo/dir in ~/.strayignore.
+    fn toggle_ignore(&mut self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let (name, abs) = match &row.kind {
+            RowKind::Repo(i) => (self.repos[*i].name.clone(), self.repos[*i].root.clone()),
+            RowKind::Dir { path, .. } => (path.clone(), self.root.join(path)),
+        };
+        let patterns = ignore::load();
+        let matched = ignore::matching_patterns(&patterns, &name, &abs);
+        let result = if matched.is_empty() {
+            ignore::add(&display_path(&abs)).map(|_| ())
+        } else {
+            matched
+                .iter()
+                .try_for_each(|p| ignore::remove(p).map(|_| ()))
+        };
+        if result.is_err() {
+            return;
+        }
+        let patterns = ignore::load();
+        for r in self.repos.iter_mut() {
+            r.ignored = ignore::matches(&patterns, &r.name, &r.root);
+        }
+        self.rebuild_rows();
     }
 
     fn rebuild_rows(&mut self) {
@@ -544,6 +575,11 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
                 KeyCode::Char('G') | KeyCode::End => app.move_sel(isize::MAX / 2),
                 KeyCode::Char('t') => app.toggle_tree(),
                 KeyCode::Char('z') => app.toggle_all_dirs(),
+                KeyCode::Char('i') => app.toggle_ignore(),
+                KeyCode::Char('I') => {
+                    app.show_ignored = !app.show_ignored;
+                    app.rebuild_rows();
+                }
                 KeyCode::Char(' ') => app.toggle_dir(false),
                 KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
                     match app.selected_row().map(|r| &r.kind) {
@@ -630,7 +666,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
 
     let keys = match app.focus {
-        Focus::List => "j/k move · h/l collapse/expand · z fold all · enter detail · t tree/flat · f filter · b branches · r rescan · esc/ctrl-c quit",
+        Focus::List => "j/k move · h/l fold · z fold all · enter detail · t tree/flat · f filter · i ignore · I ignored · b branches · r rescan · esc/ctrl-c quit",
         Focus::Detail => "j/k select · enter/l diff · p preview · b branches · J/K scroll · h/esc back",
         Focus::Diff => "j/k scroll · d/u page · n/p next/prev file · g/G top/bottom · h/q/esc back",
     };
@@ -638,16 +674,21 @@ fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
-    let attention = app.repos.iter().filter(|r| r.needs_attention()).count();
+    let attention = app
+        .repos
+        .iter()
+        .filter(|r| !r.ignored && r.needs_attention())
+        .count();
+    let ignored = app.repos.iter().filter(|r| r.ignored).count();
     let status = if attention == 0 {
         Span::styled(" all clean ✓", GREEN)
     } else {
         Span::styled(format!(" {attention} need attention"), RED)
     };
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(" stray ", BOLD.fg(Color::Magenta)),
         Span::styled(display_path(&app.root), DIM),
-        Span::raw(format!("  {} repos ·", app.repos.len())),
+        Span::raw(format!("  {} repos ·", app.repos.len() - ignored)),
         status,
         Span::styled(
             if app.show_all {
@@ -657,8 +698,18 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             },
             CYAN,
         ),
-    ]);
-    f.render_widget(Paragraph::new(line), area);
+    ];
+    if ignored > 0 {
+        spans.push(Span::styled(
+            if app.show_ignored {
+                format!("  [{ignored} ignored — shown]")
+            } else {
+                format!("  [{ignored} ignored — I to show]")
+            },
+            DIM,
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn count_span(prefix: &str, n: usize, style: Style) -> Span<'static> {
@@ -696,6 +747,9 @@ fn dir_status_spans(repos: &[Repo], covers: &[usize]) -> Vec<Span<'static>> {
     let mut attention = 0;
     for &i in covers {
         let r = &repos[i];
+        if r.ignored {
+            continue;
+        }
         dirty += r.dirty();
         unpushed += r.unpushed_total();
         stash += r.stashes;
@@ -736,14 +790,23 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                 }
                 RowKind::Repo(i) => {
                     let r = &app.repos[*i];
-                    let name_style = if r.needs_attention() { BOLD } else { DIM };
+                    let name_style = if r.needs_attention() && !r.ignored {
+                        BOLD
+                    } else {
+                        DIM
+                    };
+                    let status = if r.ignored {
+                        vec![Span::styled("ignored", DIM)]
+                    } else {
+                        repo_status_spans(r)
+                    };
                     Row::new(vec![
                         Cell::from(Line::from(vec![
                             Span::raw(indent),
                             Span::styled(row.label.clone(), name_style),
                         ])),
                         Cell::from(Span::styled(r.head.clone(), CYAN)),
-                        Cell::from(Line::from(repo_status_spans(r))),
+                        Cell::from(Line::from(status)),
                     ])
                 }
             }

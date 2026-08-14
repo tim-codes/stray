@@ -145,6 +145,10 @@ pub fn inventory(root: &Path, max_depth: usize) -> Vec<Repo> {
         .collect();
 
     let mut repos: Vec<Repo> = found.par_iter().map(|f| git::collect(f, root)).collect();
+    let patterns = crate::ignore::load();
+    for r in repos.iter_mut() {
+        r.ignored = crate::ignore::matches(&patterns, &r.name, &r.root);
+    }
     repos.sort_by(|a, b| {
         b.needs_attention()
             .cmp(&a.needs_attention())

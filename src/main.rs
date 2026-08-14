@@ -1,4 +1,5 @@
 mod git;
+mod ignore;
 mod model;
 mod report;
 mod scan;
@@ -29,10 +30,38 @@ struct Args {
     /// Include clean repos in the plain report
     #[arg(long)]
     all: bool,
+
+    /// Add a path to ~/.strayignore and exit
+    #[arg(long, value_name = "PATH")]
+    ignore: Option<String>,
+
+    /// Remove a path from ~/.strayignore and exit
+    #[arg(long, value_name = "PATH")]
+    unignore: Option<String>,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+
+    if let Some(path) = &args.ignore {
+        let entry = ignore::entry_for(path);
+        if ignore::add(&entry)? {
+            println!("added {entry} to {}", ignore::ignore_file().display());
+        } else {
+            println!("{entry} is already in {}", ignore::ignore_file().display());
+        }
+        return Ok(());
+    }
+    if let Some(path) = &args.unignore {
+        let entry = ignore::entry_for(path);
+        if ignore::remove(&entry)? {
+            println!("removed {entry} from {}", ignore::ignore_file().display());
+        } else {
+            println!("{entry} not found in {}", ignore::ignore_file().display());
+        }
+        return Ok(());
+    }
+
     let root = args
         .path
         .or_else(|| std::env::var_os("STRAY_ROOT").map(PathBuf::from))
