@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::git;
 use crate::model::{display_path, Branch, Repo, RepoKind};
 use crate::scan;
 
@@ -25,6 +26,14 @@ const SEL: Style = Style::new().bg(Color::DarkGray);
 enum Focus {
     List,
     Detail,
+    Diff,
+}
+
+/// A selectable item in the detail pane, in display order.
+#[derive(PartialEq, Clone, Copy)]
+enum DetailItem {
+    File(usize),
+    Branch(usize),
 }
 
 enum RowKind {
@@ -50,11 +59,14 @@ struct App {
     tree: bool,
     collapsed: HashSet<String>,
     focus: Focus,
-    branch_sel: usize,
+    detail_sel: usize,
     show_all_branches: bool,
     detail_scroll: u16,
-    /// Bring the selected branch into view on next draw.
-    scroll_to_branch: bool,
+    /// Bring the selected detail item into view on next draw.
+    scroll_to_sel: bool,
+    diff_title: String,
+    diff_lines: Vec<Line<'static>>,
+    diff_scroll: u16,
     quit: bool,
 }
 
@@ -71,10 +83,13 @@ impl App {
             tree: true,
             collapsed: HashSet::new(),
             focus: Focus::List,
-            branch_sel: 0,
+            detail_sel: 0,
             show_all_branches: false,
             detail_scroll: 0,
-            scroll_to_branch: false,
+            scroll_to_sel: false,
+            diff_title: String::new(),
+            diff_lines: Vec::new(),
+            diff_scroll: 0,
             quit: false,
         };
         app.rebuild_rows();
@@ -114,7 +129,7 @@ impl App {
             let sel = self.table.selected().unwrap_or(0);
             self.table.select(Some(sel.min(self.rows.len() - 1)));
         }
-        self.branch_sel = 0;
+        self.detail_sel = 0;
         self.detail_scroll = 0;
     }
 
@@ -126,7 +141,11 @@ impl App {
             let rest = name.strip_prefix(prefix).unwrap_or(name);
             let Some(pos) = rest.find('/') else {
                 rows.push(RowItem {
-                    label: if rest.is_empty() { ".".into() } else { rest.to_string() },
+                    label: if rest.is_empty() {
+                        ".".into()
+                    } else {
+                        rest.to_string()
+                    },
                     kind: RowKind::Repo(idxs[i]),
                     depth,
                     covers: vec![idxs[i]],
@@ -212,13 +231,15 @@ impl App {
         let next = (cur + delta).clamp(0, self.rows.len() as isize - 1);
         if next != cur {
             self.table.select(Some(next as usize));
-            self.branch_sel = 0;
+            self.detail_sel = 0;
             self.detail_scroll = 0;
         }
     }
 
     fn toggle_dir(&mut self, expand_only: bool) {
-        let Some(row) = self.selected_row() else { return };
+        let Some(row) = self.selected_row() else {
+            return;
+        };
         let RowKind::Dir { path, collapsed } = &row.kind else {
             return;
         };
@@ -231,15 +252,21 @@ impl App {
         let keep = self.table.selected();
         self.rebuild_rows();
         if let Some(k) = keep {
-            self.table.select(Some(k.min(self.rows.len().saturating_sub(1))));
+            self.table
+                .select(Some(k.min(self.rows.len().saturating_sub(1))));
         }
     }
 
     /// `h` in the list: collapse the selected dir, else jump to the parent dir row.
     fn collapse_or_parent(&mut self) {
-        let Some(sel) = self.table.selected() else { return };
+        let Some(sel) = self.table.selected() else {
+            return;
+        };
         if let Some(row) = self.rows.get(sel) {
-            if let RowKind::Dir { collapsed: false, .. } = row.kind {
+            if let RowKind::Dir {
+                collapsed: false, ..
+            } = row.kind
+            {
                 self.toggle_dir(false);
                 return;
             }
@@ -250,7 +277,7 @@ impl App {
             for i in (0..sel).rev() {
                 if self.rows[i].depth < depth {
                     self.table.select(Some(i));
-                    self.branch_sel = 0;
+                    self.detail_sel = 0;
                     self.detail_scroll = 0;
                     return;
                 }
@@ -266,7 +293,11 @@ impl App {
         self.tree = !self.tree;
         self.rebuild_rows();
         if let Some(repo_idx) = keep {
-            if let Some(pos) = self.rows.iter().position(|r| matches!(r.kind, RowKind::Repo(i) if i == repo_idx)) {
+            if let Some(pos) = self
+                .rows
+                .iter()
+                .position(|r| matches!(r.kind, RowKind::Repo(i) if i == repo_idx))
+            {
                 self.table.select(Some(pos));
             }
         }
@@ -279,15 +310,48 @@ impl App {
             .collect()
     }
 
-    fn move_branch(&mut self, delta: isize) {
-        let Some(repo) = self.selected_repo() else { return };
-        let n = self.displayed_branches(repo).len();
+    /// Selectable detail-pane items for `repo`: working-tree files first,
+    /// then the displayed branches.
+    fn detail_items(&self, repo: &Repo) -> Vec<DetailItem> {
+        let mut items: Vec<DetailItem> = (0..repo.status.entries.len())
+            .map(DetailItem::File)
+            .collect();
+        items.extend((0..self.displayed_branches(repo).len()).map(DetailItem::Branch));
+        items
+    }
+
+    fn selected_detail_item(&self) -> Option<DetailItem> {
+        let repo = self.selected_repo()?;
+        self.detail_items(repo).get(self.detail_sel).copied()
+    }
+
+    fn move_detail(&mut self, delta: isize) {
+        let Some(repo) = self.selected_repo() else {
+            return;
+        };
+        let n = self.detail_items(repo).len();
         if n == 0 {
             return;
         }
-        let next = (self.branch_sel as isize + delta).clamp(0, n as isize - 1);
-        self.branch_sel = next as usize;
-        self.scroll_to_branch = true;
+        let next = (self.detail_sel as isize + delta).clamp(0, n as isize - 1);
+        self.detail_sel = next as usize;
+        self.scroll_to_sel = true;
+    }
+
+    /// Enter on a working-tree file: load its diff and switch to the diff view.
+    fn open_diff(&mut self) {
+        let Some(DetailItem::File(fi)) = self.selected_detail_item() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo() else {
+            return;
+        };
+        let entry = &repo.status.entries[fi];
+        let raw = git::file_diff(&repo.root, &entry.code, &entry.path);
+        self.diff_title = format!(" {} · {} ", repo.name, entry.path);
+        self.diff_lines = render_diff(&raw);
+        self.diff_scroll = 0;
+        self.focus = Focus::Diff;
     }
 
     fn rescan(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
@@ -336,24 +400,32 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
                 continue;
             }
             (KeyCode::Char('J'), _) => {
-                app.detail_scroll = app.detail_scroll.saturating_add(4);
+                if app.focus == Focus::Diff {
+                    app.diff_scroll = app.diff_scroll.saturating_add(4);
+                } else {
+                    app.detail_scroll = app.detail_scroll.saturating_add(4);
+                }
                 continue;
             }
             (KeyCode::Char('K'), _) => {
-                app.detail_scroll = app.detail_scroll.saturating_sub(4);
+                if app.focus == Focus::Diff {
+                    app.diff_scroll = app.diff_scroll.saturating_sub(4);
+                } else {
+                    app.detail_scroll = app.detail_scroll.saturating_sub(4);
+                }
                 continue;
             }
-            (KeyCode::Char('b'), _) => {
+            (KeyCode::Char('b'), _) if app.focus != Focus::Diff => {
                 app.show_all_branches = !app.show_all_branches;
-                app.branch_sel = 0;
-                app.scroll_to_branch = app.focus == Focus::Detail;
+                app.detail_sel = 0;
+                app.scroll_to_sel = app.focus == Focus::Detail;
                 continue;
             }
-            (KeyCode::Char('r'), _) => {
+            (KeyCode::Char('r'), _) if app.focus != Focus::Diff => {
                 app.rescan(terminal)?;
                 continue;
             }
-            (KeyCode::Char('f'), _) => {
+            (KeyCode::Char('f'), _) if app.focus != Focus::Diff => {
                 app.show_all = !app.show_all;
                 app.rebuild_rows();
                 continue;
@@ -378,8 +450,8 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
                         }
                         Some(RowKind::Repo(_)) => {
                             app.focus = Focus::Detail;
-                            app.branch_sel = 0;
-                            app.scroll_to_branch = true;
+                            app.detail_sel = 0;
+                            app.scroll_to_sel = true;
                         }
                         None => {}
                     }
@@ -391,10 +463,31 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
                 KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace => {
                     app.focus = Focus::List;
                 }
-                KeyCode::Down | KeyCode::Char('j') => app.move_branch(1),
-                KeyCode::Up | KeyCode::Char('k') => app.move_branch(-1),
+                KeyCode::Down | KeyCode::Char('j') => app.move_detail(1),
+                KeyCode::Up | KeyCode::Char('k') => app.move_detail(-1),
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => app.open_diff(),
                 KeyCode::PageDown => app.detail_scroll = app.detail_scroll.saturating_add(4),
                 KeyCode::PageUp => app.detail_scroll = app.detail_scroll.saturating_sub(4),
+                _ => {}
+            },
+            Focus::Diff => match key.code {
+                KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace => {
+                    app.focus = Focus::Detail;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.diff_scroll = app.diff_scroll.saturating_add(1)
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.diff_scroll = app.diff_scroll.saturating_sub(1)
+                }
+                KeyCode::Char('d') | KeyCode::PageDown => {
+                    app.diff_scroll = app.diff_scroll.saturating_add(20)
+                }
+                KeyCode::Char('u') | KeyCode::PageUp => {
+                    app.diff_scroll = app.diff_scroll.saturating_sub(20)
+                }
+                KeyCode::Char('g') | KeyCode::Home => app.diff_scroll = 0,
+                KeyCode::Char('G') | KeyCode::End => app.diff_scroll = u16::MAX,
                 _ => {}
             },
         }
@@ -412,14 +505,20 @@ fn draw(f: &mut Frame, app: &mut App) {
 
     draw_header(f, app, header);
 
-    let [left, right] =
-        Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(main);
-    draw_list(f, app, left);
-    draw_detail(f, app, right);
+    if app.focus == Focus::Diff {
+        draw_diff(f, app, main);
+    } else {
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .areas(main);
+        draw_list(f, app, left);
+        draw_detail(f, app, right);
+    }
 
     let keys = match app.focus {
         Focus::List => "j/k move · h/l collapse/expand · enter detail · t tree/flat · f filter · b branches · J/K scroll · r rescan · q quit",
-        Focus::Detail => "j/k branch · b all/outstanding branches · J/K scroll · h/esc back · q quit",
+        Focus::Detail => "j/k select · enter/l diff · b all/outstanding branches · J/K scroll · h/esc back · q quit",
+        Focus::Diff => "j/k scroll · d/u page · g/G top/bottom · h/esc back · q quit",
     };
     f.render_widget(Paragraph::new(keys).style(DIM), footer);
 }
@@ -542,7 +641,11 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         DIM
     };
-    let title = if app.tree { " repos (tree) " } else { " repos " };
+    let title = if app.tree {
+        " repos (tree) "
+    } else {
+        " repos "
+    };
     let table = Table::new(
         rows,
         [
@@ -576,18 +679,21 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
         .border_style(border_style)
         .title(" detail ");
 
-    let (lines, branch_range) = match app.selected_row() {
+    let (lines, sel_range) = match app.selected_row() {
         Some(row) => match row.kind {
-            RowKind::Repo(i) => detail_lines(
-                &app.repos[i],
-                app.branch_sel,
-                app.show_all_branches,
-                focused,
-                &app.displayed_branches(&app.repos[i])
-                    .iter()
-                    .map(|b| b.name.clone())
-                    .collect::<Vec<_>>(),
-            ),
+            RowKind::Repo(i) => {
+                let sel = app.detail_items(&app.repos[i]).get(app.detail_sel).copied();
+                detail_lines(
+                    &app.repos[i],
+                    sel,
+                    app.show_all_branches,
+                    focused,
+                    &app.displayed_branches(&app.repos[i])
+                        .iter()
+                        .map(|b| b.name.clone())
+                        .collect::<Vec<_>>(),
+                )
+            }
             RowKind::Dir { .. } => (dir_lines(&app.repos, &row.covers), None),
         },
         None => (
@@ -596,10 +702,10 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
         ),
     };
 
-    // Keep the selected branch visible when stepping with j/k.
+    // Keep the selected item visible when stepping with j/k.
     let inner_height = area.height.saturating_sub(2) as usize;
-    if app.scroll_to_branch {
-        if let Some((start, end)) = branch_range {
+    if app.scroll_to_sel {
+        if let Some((start, end)) = sel_range {
             let scroll = app.detail_scroll as usize;
             if start < scroll {
                 app.detail_scroll = start as u16;
@@ -607,7 +713,7 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
                 app.detail_scroll = (end + 1 - inner_height) as u16;
             }
         }
-        app.scroll_to_branch = false;
+        app.scroll_to_sel = false;
     }
     let max_scroll = lines.len().saturating_sub(inner_height.max(1)) as u16;
     app.detail_scroll = app.detail_scroll.min(max_scroll);
@@ -629,7 +735,11 @@ fn dir_lines(repos: &[Repo], covers: &[usize]) -> Vec<Line<'static>> {
     lines.push(Line::raw(""));
     for &i in covers {
         let r = &repos[i];
-        let style = if r.needs_attention() { Style::new() } else { DIM };
+        let style = if r.needs_attention() {
+            Style::new()
+        } else {
+            DIM
+        };
         let mut spans = vec![
             Span::styled(
                 if r.needs_attention() { "! " } else { "✓ " },
@@ -645,16 +755,16 @@ fn dir_lines(repos: &[Repo], covers: &[usize]) -> Vec<Line<'static>> {
 }
 
 /// Build the detail pane lines for a repo. Returns the lines plus the
-/// (start, end) line range of the selected branch, for scroll-into-view.
+/// (start, end) line range of the selected item, for scroll-into-view.
 fn detail_lines(
     repo: &Repo,
-    branch_sel: usize,
+    sel: Option<DetailItem>,
     show_all_branches: bool,
     focused: bool,
     displayed: &[String],
 ) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
     let mut lines: Vec<Line> = Vec::new();
-    let mut branch_range: Option<(usize, usize)> = None;
+    let mut sel_range: Option<(usize, usize)> = None;
 
     lines.push(Line::from(vec![
         Span::styled(display_path(&repo.root), BOLD),
@@ -727,19 +837,27 @@ fn detail_lines(
     if s.total() == 0 {
         lines.push(Line::from(Span::styled("  clean", GREEN)));
     } else {
-        for e in &s.entries {
-            let mut spans = vec![Span::raw("  ")];
+        for (fi, e) in s.entries.iter().enumerate() {
+            let selected = focused && sel == Some(DetailItem::File(fi));
+            let mut spans = vec![Span::raw(if selected { "▶ " } else { "  " })];
             if e.code == "??" {
                 spans.push(Span::styled("??", YELLOW));
             } else if s.conflicts > 0 && e.code.contains('U') {
-                spans.push(Span::styled(e.code.clone(), RED.add_modifier(Modifier::BOLD)));
+                spans.push(Span::styled(
+                    e.code.clone(),
+                    RED.add_modifier(Modifier::BOLD),
+                ));
             } else {
                 spans.push(Span::styled(e.code[..1].to_string(), GREEN));
                 spans.push(Span::styled(e.code[1..].to_string(), RED));
             }
             spans.push(Span::raw(" "));
             spans.push(Span::raw(e.path.clone()));
-            lines.push(Line::from(spans));
+            let line = Line::from(spans);
+            lines.push(if selected { line.style(SEL) } else { line });
+            if selected {
+                sel_range = Some((lines.len() - 1, lines.len() - 1));
+            }
         }
     }
     if repo.stashes > 0 {
@@ -767,8 +885,10 @@ fn detail_lines(
 
         let branch_by_name = |n: &str| repo.branches.iter().find(|b| b.name == n);
         for (bi, bname) in displayed.iter().enumerate() {
-            let Some(b) = branch_by_name(bname) else { continue };
-            let selected = focused && bi == branch_sel;
+            let Some(b) = branch_by_name(bname) else {
+                continue;
+            };
+            let selected = focused && sel == Some(DetailItem::Branch(bi));
             let start = lines.len();
 
             let mut spans = vec![
@@ -832,7 +952,7 @@ fn detail_lines(
                 )));
             }
             if selected {
-                branch_range = Some((start, lines.len() - 1));
+                sel_range = Some((start, lines.len() - 1));
             }
         }
         if displayed.is_empty() {
@@ -881,5 +1001,80 @@ fn detail_lines(
         }
     }
 
-    (lines, branch_range)
+    (lines, sel_range)
+}
+
+/// Full-width diff view for the file opened from the detail pane.
+fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let max_scroll = app.diff_lines.len().saturating_sub(inner_height.max(1)) as u16;
+    app.diff_scroll = app.diff_scroll.min(max_scroll);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(Color::Magenta))
+        .title(app.diff_title.clone());
+    f.render_widget(
+        Paragraph::new(app.diff_lines.clone())
+            .block(block)
+            .scroll((app.diff_scroll, 0)),
+        area,
+    );
+}
+
+/// Style raw `git diff` output, diff-so-fancy style: file headers become
+/// bold separators, noise lines are dropped, +/- lines are colored.
+fn render_diff(raw: &str) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line> = Vec::new();
+    for l in raw.lines() {
+        if let Some(rest) = l.strip_prefix("diff --git ") {
+            // "a/path b/path" → one bold header with a rule above it.
+            let path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
+            if !lines.is_empty() {
+                lines.push(Line::raw(""));
+            }
+            lines.push(Line::from(Span::styled("─".repeat(60), DIM)));
+            lines.push(Line::from(Span::styled(path, BOLD.fg(Color::Magenta))));
+            lines.push(Line::from(Span::styled("─".repeat(60), DIM)));
+        } else if l.starts_with("index ")
+            || l.starts_with("--- ")
+            || l.starts_with("+++ ")
+            || l.starts_with("similarity index")
+        {
+            // Noise once the header carries the filename.
+        } else if l.starts_with("new file mode")
+            || l.starts_with("deleted file mode")
+            || l.starts_with("old mode")
+            || l.starts_with("new mode")
+            || l.starts_with("rename from")
+            || l.starts_with("rename to")
+            || l.starts_with("Binary files")
+        {
+            lines.push(Line::from(Span::styled(l.to_string(), YELLOW)));
+        } else if let Some(rest) = l.strip_prefix("@@") {
+            // "@@ -a,b +c,d @@ context" → dim marker, cyan ranges, context after
+            let (ranges, ctx) = match rest.split_once("@@") {
+                Some((r, c)) => (r.trim().to_string(), c.to_string()),
+                None => (rest.trim().to_string(), String::new()),
+            };
+            let mut spans = vec![
+                Span::styled("@ ".to_string(), DIM),
+                Span::styled(ranges, CYAN.add_modifier(Modifier::BOLD)),
+            ];
+            if !ctx.trim().is_empty() {
+                spans.push(Span::styled(format!(" ·{ctx}"), DIM));
+            }
+            lines.push(Line::from(spans));
+        } else if l.starts_with('+') {
+            lines.push(Line::from(Span::styled(l.to_string(), GREEN)));
+        } else if l.starts_with('-') {
+            lines.push(Line::from(Span::styled(l.to_string(), RED)));
+        } else {
+            lines.push(Line::raw(l.to_string()));
+        }
+    }
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled("(no diff)", DIM)));
+    }
+    lines
 }

@@ -47,8 +47,11 @@ has no stray work on it before you walk away.
 - The detail pane shows the working tree as a `git status -sb` style file list
   (`## main...origin/main [ahead 1]` plus ` M path` lines).
 - Press `Enter` (or `l`) on a repo to **step into the detail pane**: `j`/`k`
-  then moves between branches, expanding the selected branch to list its
-  actual unpushed commits.
+  then moves between working-tree files and branches. A selected branch
+  expands to list its actual unpushed commits; `Enter` (or `l`) on a file
+  opens a **full-width diff preview** (staged + unstaged vs `HEAD`;
+  untracked files show as all-new), scrollable with `j`/`k`, `d`/`u`,
+  `g`/`G` — `h`/`Esc` goes back.
 - Branches shown default to **outstanding only** (unpushed, no/gone upstream,
   ahead/behind — the current branch is always shown); press `b` to toggle
   listing all branches. The header shows which mode you're in ("3 of 4").
@@ -85,9 +88,9 @@ works in scripts and shell prompts.
 
 | Key | Action |
 | --- | --- |
-| `j`/`k`, arrows | select repo (or branch, when the detail pane is focused) |
-| `Enter` / `l` | focus the detail pane; on a directory: expand/toggle |
-| `h` / `Esc` | back to the repo list; on an expanded directory: collapse |
+| `j`/`k`, arrows | select repo (or file/branch, when the detail pane is focused) |
+| `Enter` / `l` | focus the detail pane; on a directory: expand/toggle; on a file: diff preview |
+| `h` / `Esc` | back out (diff → detail → repo list); on an expanded directory: collapse |
 | `t` | tree view ↔ flat attention-first list |
 | `f` | toggle all repos ↔ attention only |
 | `b` | toggle all branches ↔ outstanding branches in the detail pane |

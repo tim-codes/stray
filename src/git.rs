@@ -23,6 +23,39 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Diff for one working-tree file, for the preview pane. `code` is the
+/// two-char status code, `path` the status entry path ("old -> new" for
+/// renames).
+pub fn file_diff(root: &Path, code: &str, path: &str) -> String {
+    // Renames render as "orig -> new"; diff wants the new path.
+    let path = path.split(" -> ").last().unwrap_or(path);
+
+    if code == "??" {
+        // Untracked: diff against /dev/null so the whole file shows as added.
+        // --no-index exits 1 when the files differ, so read stdout directly.
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["diff", "--no-index", "--", "/dev/null", path])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output();
+        return match out {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Err(e) => format!("failed to run git: {e}"),
+        };
+    }
+
+    // HEAD..worktree covers staged and unstaged changes in one view; fall back
+    // for repos with no commits yet.
+    match git(root, &["diff", "HEAD", "--", path]) {
+        Ok(o) if !o.is_empty() => o,
+        Ok(_) => git(root, &["diff", "--", path]).unwrap_or_default(),
+        Err(_) => git(root, &["diff", "--cached", "--", path])
+            .or_else(|_| git(root, &["diff", "--", path]))
+            .unwrap_or_else(|e| e),
+    }
+}
+
 struct HeadInfo {
     head: String,
     detached: bool,
@@ -66,7 +99,10 @@ fn parse_status(text: &str) -> (StatusCounts, HeadInfo) {
             if xy.get(1).is_some_and(|c| *c != '.') {
                 counts.unstaged += 1;
             }
-            let code: String = xy.iter().map(|c| if *c == '.' { ' ' } else { *c }).collect();
+            let code: String = xy
+                .iter()
+                .map(|c| if *c == '.' { ' ' } else { *c })
+                .collect();
             let path = if line.starts_with("1 ") {
                 line.splitn(9, ' ').nth(8).unwrap_or("").to_string()
             } else {
@@ -189,7 +225,11 @@ fn branches(dir: &Path, head: &str, has_remote: bool, errors: &mut Vec<String>) 
         result.push(Branch {
             is_head: name == head,
             name,
-            upstream: if upstream.is_empty() { None } else { Some(upstream) },
+            upstream: if upstream.is_empty() {
+                None
+            } else {
+                Some(upstream)
+            },
             gone,
             ahead,
             behind,
@@ -277,7 +317,11 @@ pub fn collect(found: &Found, scan_root: &Path) -> Repo {
         .strip_prefix(scan_root)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| root.to_string_lossy().into_owned());
-    let name = if name.is_empty() { ".".to_string() } else { name };
+    let name = if name.is_empty() {
+        ".".to_string()
+    } else {
+        name
+    };
 
     let mut repo = Repo {
         root: root.clone(),
