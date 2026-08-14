@@ -1078,3 +1078,136 @@ fn render_diff(raw: &str) -> Vec<Line<'static>> {
     }
     lines
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Concatenated plain text of a rendered line, ignoring styling.
+    fn text(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn texts(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(text).collect()
+    }
+
+    #[test]
+    fn empty_diff_shows_placeholder() {
+        let lines = render_diff("");
+        assert_eq!(texts(&lines), vec!["(no diff)".to_string()]);
+    }
+
+    #[test]
+    fn file_header_becomes_filename_with_rules() {
+        let raw = "diff --git a/src/foo.rs b/src/foo.rs\nindex abc..def 100644\n--- a/src/foo.rs\n+++ b/src/foo.rs\n";
+        let lines = render_diff(raw);
+        let t = texts(&lines);
+        // rule, filename, rule — index/---/+++ lines are dropped as noise.
+        assert_eq!(t.len(), 3);
+        assert!(t[0].chars().all(|c| c == '─'));
+        assert_eq!(t[1], "src/foo.rs");
+        assert!(t[2].chars().all(|c| c == '─'));
+    }
+
+    #[test]
+    fn hunk_header_is_restyled() {
+        let raw = "@@ -1,3 +1,4 @@ fn main() {\n";
+        let lines = render_diff(raw);
+        assert_eq!(texts(&lines), vec!["@ -1,3 +1,4 · fn main() {".to_string()]);
+    }
+
+    #[test]
+    fn hunk_header_without_context_has_no_trailing_dot() {
+        let raw = "@@ -1,3 +1,4 @@\n";
+        let lines = render_diff(raw);
+        assert_eq!(texts(&lines), vec!["@ -1,3 +1,4".to_string()]);
+    }
+
+    #[test]
+    fn added_and_removed_lines_are_kept_verbatim() {
+        let raw = "+added line\n-removed line\n context line\n";
+        let lines = render_diff(raw);
+        assert_eq!(
+            texts(&lines),
+            vec![
+                "+added line".to_string(),
+                "-removed line".to_string(),
+                " context line".to_string(),
+            ]
+        );
+        // Colors: green for +, red for -.
+        assert_eq!(lines[0].spans[0].style, GREEN);
+        assert_eq!(lines[1].spans[0].style, RED);
+    }
+
+    #[test]
+    fn full_diff_end_to_end() {
+        let raw = "\
+diff --git a/file.txt b/file.txt
+index 111..222 100644
+--- a/file.txt
++++ b/file.txt
+@@ -1,2 +1,2 @@
+ unchanged
+-old line
++new line
+";
+        let lines = render_diff(raw);
+        let t = texts(&lines);
+        assert_eq!(
+            t,
+            vec![
+                "─".repeat(60),
+                "file.txt".to_string(),
+                "─".repeat(60),
+                "@ -1,2 +1,2".to_string(),
+                " unchanged".to_string(),
+                "-old line".to_string(),
+                "+new line".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn multiple_files_separated_by_blank_line() {
+        let raw = "diff --git a/a.txt b/a.txt\n+x\ndiff --git a/b.txt b/b.txt\n+y\n";
+        let lines = render_diff(raw);
+        let t = texts(&lines);
+        // First header has no leading blank; second header is preceded by one.
+        assert_eq!(
+            t,
+            vec![
+                "─".repeat(60),
+                "a.txt".to_string(),
+                "─".repeat(60),
+                "+x".to_string(),
+                "".to_string(),
+                "─".repeat(60),
+                "b.txt".to_string(),
+                "─".repeat(60),
+                "+y".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn special_mode_lines_are_kept_and_highlighted() {
+        let raw = "new file mode 100644\ndeleted file mode 100644\nrename from a.txt\nrename to b.txt\nBinary files a and b differ\n";
+        let lines = render_diff(raw);
+        let t = texts(&lines);
+        assert_eq!(
+            t,
+            vec![
+                "new file mode 100644".to_string(),
+                "deleted file mode 100644".to_string(),
+                "rename from a.txt".to_string(),
+                "rename to b.txt".to_string(),
+                "Binary files a and b differ".to_string(),
+            ]
+        );
+        for line in &lines {
+            assert_eq!(line.spans[0].style, YELLOW);
+        }
+    }
+}
