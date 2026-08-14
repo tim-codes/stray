@@ -26,7 +26,10 @@ pub enum Found {
     Bare(PathBuf),
     Submodule(PathBuf),
     /// A worktree checkout; `main` is the repo it belongs to.
-    Worktree { path: PathBuf, main: PathBuf },
+    Worktree {
+        path: PathBuf,
+        main: PathBuf,
+    },
 }
 
 impl Found {
@@ -111,10 +114,7 @@ fn looks_bare(dir: &Path) -> bool {
         return false;
     }
     fs::read_to_string(dir.join("config"))
-        .map(|c| {
-            c.lines()
-                .any(|l| l.trim().replace(' ', "") == "bare=true")
-        })
+        .map(|c| c.lines().any(|l| l.trim().replace(' ', "") == "bare=true"))
         .unwrap_or(false)
 }
 
@@ -127,7 +127,11 @@ pub fn inventory(root: &Path, max_depth: usize) -> Vec<Repo> {
     let repo_roots: HashSet<PathBuf> = found
         .iter()
         .filter(|f| !matches!(f, Found::Worktree { .. }))
-        .map(|f| f.path().canonicalize().unwrap_or_else(|_| f.path().to_path_buf()))
+        .map(|f| {
+            f.path()
+                .canonicalize()
+                .unwrap_or_else(|_| f.path().to_path_buf())
+        })
         .collect();
     let found: Vec<Found> = found
         .into_iter()

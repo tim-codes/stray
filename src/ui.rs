@@ -22,6 +22,14 @@ const DIM: Style = Style::new().fg(Color::DarkGray);
 const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
 const SEL: Style = Style::new().bg(Color::DarkGray);
 
+/// Inline preview: how many styled lines to show under the selected file.
+const PREVIEW_MAX_LINES: usize = 12;
+/// Inline preview: only style the head of the raw diff, so lockfile-sized
+/// diffs stay cheap to preview.
+const PREVIEW_RAW_CAP: usize = 400;
+/// Full diff view: hard cap on rendered lines for pathological diffs.
+const FULL_DIFF_CAP: usize = 100_000;
+
 #[derive(PartialEq, Clone, Copy)]
 enum Focus {
     List,
@@ -67,6 +75,10 @@ struct App {
     diff_title: String,
     diff_lines: Vec<Line<'static>>,
     diff_scroll: u16,
+    /// Inline diff preview under the selected file in the detail pane.
+    inline_preview: bool,
+    preview_key: Option<(PathBuf, String, String)>,
+    preview_lines: Vec<Line<'static>>,
     quit: bool,
 }
 
@@ -90,6 +102,9 @@ impl App {
             diff_title: String::new(),
             diff_lines: Vec::new(),
             diff_scroll: 0,
+            inline_preview: true,
+            preview_key: None,
+            preview_lines: Vec::new(),
             quit: false,
         };
         app.rebuild_rows();
@@ -348,10 +363,76 @@ impl App {
         };
         let entry = &repo.status.entries[fi];
         let raw = git::file_diff(&repo.root, &entry.code, &entry.path);
-        self.diff_title = format!(" {} · {} ", repo.name, entry.path);
-        self.diff_lines = render_diff(&raw);
+        self.diff_title = format!(
+            " {} · {}  ({}/{}) ",
+            repo.name,
+            entry.path,
+            fi + 1,
+            repo.status.entries.len()
+        );
+        self.diff_lines = render_diff(&raw, FULL_DIFF_CAP);
         self.diff_scroll = 0;
         self.focus = Focus::Diff;
+    }
+
+    /// n/p inside the diff view: jump to the next/previous file's diff.
+    fn diff_step(&mut self, delta: isize) {
+        let Some(repo) = self.selected_repo() else {
+            return;
+        };
+        let files = repo.status.entries.len() as isize;
+        let Some(DetailItem::File(fi)) = self.selected_detail_item() else {
+            return;
+        };
+        let next = (fi as isize + delta).clamp(0, files - 1);
+        if next != fi as isize {
+            // Files come first in the item list, so the index maps directly.
+            self.detail_sel = next as usize;
+            self.scroll_to_sel = true;
+            self.open_diff();
+        }
+    }
+
+    /// Refresh the cached inline preview for the selected file, if needed.
+    fn ensure_preview(&mut self) {
+        let Some(DetailItem::File(fi)) = self.selected_detail_item() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo() else {
+            return;
+        };
+        let entry = &repo.status.entries[fi];
+        let key = (repo.root.clone(), entry.path.clone(), entry.code.clone());
+        if self.preview_key.as_ref() == Some(&key) {
+            return;
+        }
+        let raw = git::file_diff(&repo.root, &entry.code, &entry.path);
+        // Keep huge diffs (lockfiles…) cheap: style only the head of the diff.
+        let total = raw.lines().count();
+        let head: Vec<&str> = raw.lines().take(PREVIEW_RAW_CAP).collect();
+        let mut styled = render_diff(&head.join("\n"), usize::MAX);
+        // Drop the rule/filename/rule header — the file row above names it.
+        if styled.len() >= 3 {
+            styled.drain(..3);
+        }
+        let truncated = total > PREVIEW_RAW_CAP || styled.len() > PREVIEW_MAX_LINES;
+        let mut lines: Vec<Line<'static>> = styled
+            .into_iter()
+            .take(PREVIEW_MAX_LINES)
+            .map(|l| {
+                let mut spans = vec![Span::raw("      ")];
+                spans.extend(l.spans);
+                Line::from(spans)
+            })
+            .collect();
+        if truncated {
+            lines.push(Line::from(Span::styled(
+                "      … enter/l for full diff",
+                DIM,
+            )));
+        }
+        self.preview_key = Some(key);
+        self.preview_lines = lines;
     }
 
     fn rescan(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
@@ -365,6 +446,8 @@ impl App {
             );
         })?;
         self.repos = scan::inventory(&self.root, self.depth);
+        self.preview_key = None;
+        self.preview_lines.clear();
         self.rebuild_rows();
         Ok(())
     }
@@ -391,10 +474,6 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
         }
         // Global keys
         match (key.code, key.modifiers) {
-            (KeyCode::Char('q'), _) => {
-                app.quit = true;
-                continue;
-            }
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                 app.quit = true;
                 continue;
@@ -466,14 +545,24 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
                 KeyCode::Down | KeyCode::Char('j') => app.move_detail(1),
                 KeyCode::Up | KeyCode::Char('k') => app.move_detail(-1),
                 KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => app.open_diff(),
+                KeyCode::Char('p') => {
+                    app.inline_preview = !app.inline_preview;
+                    app.scroll_to_sel = true;
+                }
                 KeyCode::PageDown => app.detail_scroll = app.detail_scroll.saturating_add(4),
                 KeyCode::PageUp => app.detail_scroll = app.detail_scroll.saturating_sub(4),
                 _ => {}
             },
             Focus::Diff => match key.code {
-                KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace => {
+                KeyCode::Esc
+                | KeyCode::Left
+                | KeyCode::Char('h')
+                | KeyCode::Char('q')
+                | KeyCode::Backspace => {
                     app.focus = Focus::Detail;
                 }
+                KeyCode::Char('n') | KeyCode::Tab => app.diff_step(1),
+                KeyCode::Char('p') | KeyCode::BackTab => app.diff_step(-1),
                 KeyCode::Down | KeyCode::Char('j') => {
                     app.diff_scroll = app.diff_scroll.saturating_add(1)
                 }
@@ -516,9 +605,9 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
 
     let keys = match app.focus {
-        Focus::List => "j/k move · h/l collapse/expand · enter detail · t tree/flat · f filter · b branches · J/K scroll · r rescan · q quit",
-        Focus::Detail => "j/k select · enter/l diff · b all/outstanding branches · J/K scroll · h/esc back · q quit",
-        Focus::Diff => "j/k scroll · d/u page · g/G top/bottom · h/esc back · q quit",
+        Focus::List => "j/k move · h/l collapse/expand · enter detail · t tree/flat · f filter · b branches · J/K scroll · r rescan · esc/ctrl-c quit",
+        Focus::Detail => "j/k select · enter/l diff · p preview · b branches · J/K scroll · h/esc back",
+        Focus::Diff => "j/k scroll · d/u page · n/p next/prev file · g/G top/bottom · h/q/esc back",
     };
     f.render_widget(Paragraph::new(keys).style(DIM), footer);
 }
@@ -679,6 +768,15 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
         .border_style(border_style)
         .title(" detail ");
 
+    if focused && app.inline_preview {
+        app.ensure_preview();
+    }
+    let preview = if focused && app.inline_preview {
+        Some(app.preview_lines.as_slice())
+    } else {
+        None
+    };
+
     let (lines, sel_range) = match app.selected_row() {
         Some(row) => match row.kind {
             RowKind::Repo(i) => {
@@ -692,6 +790,7 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
                         .iter()
                         .map(|b| b.name.clone())
                         .collect::<Vec<_>>(),
+                    preview,
                 )
             }
             RowKind::Dir { .. } => (dir_lines(&app.repos, &row.covers), None),
@@ -762,6 +861,7 @@ fn detail_lines(
     show_all_branches: bool,
     focused: bool,
     displayed: &[String],
+    preview: Option<&[Line<'static>]>,
 ) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
     let mut lines: Vec<Line> = Vec::new();
     let mut sel_range: Option<(usize, usize)> = None;
@@ -856,7 +956,11 @@ fn detail_lines(
             let line = Line::from(spans);
             lines.push(if selected { line.style(SEL) } else { line });
             if selected {
-                sel_range = Some((lines.len() - 1, lines.len() - 1));
+                let start = lines.len() - 1;
+                if let Some(p) = preview {
+                    lines.extend(p.iter().cloned());
+                }
+                sel_range = Some((start, lines.len() - 1));
             }
         }
     }
@@ -1014,19 +1118,26 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         .borders(Borders::ALL)
         .border_style(Style::new().fg(Color::Magenta))
         .title(app.diff_title.clone());
-    f.render_widget(
-        Paragraph::new(app.diff_lines.clone())
-            .block(block)
-            .scroll((app.diff_scroll, 0)),
-        area,
-    );
+    // Only clone the visible window, so huge diffs cost O(screen) per frame.
+    let start = app.diff_scroll as usize;
+    let end = (start + inner_height).min(app.diff_lines.len());
+    let visible: Vec<Line> = app.diff_lines[start..end].to_vec();
+    f.render_widget(Paragraph::new(visible).block(block), area);
 }
 
 /// Style raw `git diff` output, diff-so-fancy style: file headers become
 /// bold separators, noise lines are dropped, +/- lines are colored.
-fn render_diff(raw: &str) -> Vec<Line<'static>> {
+/// Stops after `max` rendered lines with a truncation note.
+fn render_diff(raw: &str, max: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::new();
     for l in raw.lines() {
+        if lines.len() >= max {
+            lines.push(Line::from(Span::styled(
+                format!("… diff truncated at {max} lines"),
+                YELLOW,
+            )));
+            break;
+        }
         if let Some(rest) = l.strip_prefix("diff --git ") {
             // "a/path b/path" → one bold header with a rule above it.
             let path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
@@ -1094,14 +1205,14 @@ mod tests {
 
     #[test]
     fn empty_diff_shows_placeholder() {
-        let lines = render_diff("");
+        let lines = render_diff("", usize::MAX);
         assert_eq!(texts(&lines), vec!["(no diff)".to_string()]);
     }
 
     #[test]
     fn file_header_becomes_filename_with_rules() {
         let raw = "diff --git a/src/foo.rs b/src/foo.rs\nindex abc..def 100644\n--- a/src/foo.rs\n+++ b/src/foo.rs\n";
-        let lines = render_diff(raw);
+        let lines = render_diff(raw, usize::MAX);
         let t = texts(&lines);
         // rule, filename, rule — index/---/+++ lines are dropped as noise.
         assert_eq!(t.len(), 3);
@@ -1113,21 +1224,21 @@ mod tests {
     #[test]
     fn hunk_header_is_restyled() {
         let raw = "@@ -1,3 +1,4 @@ fn main() {\n";
-        let lines = render_diff(raw);
+        let lines = render_diff(raw, usize::MAX);
         assert_eq!(texts(&lines), vec!["@ -1,3 +1,4 · fn main() {".to_string()]);
     }
 
     #[test]
     fn hunk_header_without_context_has_no_trailing_dot() {
         let raw = "@@ -1,3 +1,4 @@\n";
-        let lines = render_diff(raw);
+        let lines = render_diff(raw, usize::MAX);
         assert_eq!(texts(&lines), vec!["@ -1,3 +1,4".to_string()]);
     }
 
     #[test]
     fn added_and_removed_lines_are_kept_verbatim() {
         let raw = "+added line\n-removed line\n context line\n";
-        let lines = render_diff(raw);
+        let lines = render_diff(raw, usize::MAX);
         assert_eq!(
             texts(&lines),
             vec![
@@ -1153,7 +1264,7 @@ index 111..222 100644
 -old line
 +new line
 ";
-        let lines = render_diff(raw);
+        let lines = render_diff(raw, usize::MAX);
         let t = texts(&lines);
         assert_eq!(
             t,
@@ -1172,7 +1283,7 @@ index 111..222 100644
     #[test]
     fn multiple_files_separated_by_blank_line() {
         let raw = "diff --git a/a.txt b/a.txt\n+x\ndiff --git a/b.txt b/b.txt\n+y\n";
-        let lines = render_diff(raw);
+        let lines = render_diff(raw, usize::MAX);
         let t = texts(&lines);
         // First header has no leading blank; second header is preceded by one.
         assert_eq!(
@@ -1194,7 +1305,7 @@ index 111..222 100644
     #[test]
     fn special_mode_lines_are_kept_and_highlighted() {
         let raw = "new file mode 100644\ndeleted file mode 100644\nrename from a.txt\nrename to b.txt\nBinary files a and b differ\n";
-        let lines = render_diff(raw);
+        let lines = render_diff(raw, usize::MAX);
         let t = texts(&lines);
         assert_eq!(
             t,
