@@ -318,6 +318,30 @@ impl App {
         }
     }
 
+    /// `z` in the tree: expand all if anything is collapsed, else collapse all.
+    fn toggle_all_dirs(&mut self) {
+        if !self.tree {
+            return;
+        }
+        let had_collapsed = !self.collapsed.is_empty();
+        self.collapsed.clear();
+        if !had_collapsed {
+            // Build fully-expanded rows and collapse every dir found.
+            let mut idxs = self.visible_repo_idxs();
+            idxs.sort_by(|&a, &b| self.repos[a].name.cmp(&self.repos[b].name));
+            let mut rows = Vec::new();
+            self.build_level(&idxs, "", 0, &mut rows);
+            self.collapsed = rows
+                .iter()
+                .filter_map(|r| match &r.kind {
+                    RowKind::Dir { path, .. } => Some(path.clone()),
+                    RowKind::Repo(_) => None,
+                })
+                .collect();
+        }
+        self.rebuild_rows();
+    }
+
     fn displayed_branches<'a>(&self, repo: &'a Repo) -> Vec<&'a Branch> {
         repo.branches
             .iter()
@@ -519,6 +543,7 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
                 KeyCode::Char('g') | KeyCode::Home => app.move_sel(isize::MIN / 2),
                 KeyCode::Char('G') | KeyCode::End => app.move_sel(isize::MAX / 2),
                 KeyCode::Char('t') => app.toggle_tree(),
+                KeyCode::Char('z') => app.toggle_all_dirs(),
                 KeyCode::Char(' ') => app.toggle_dir(false),
                 KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
                     match app.selected_row().map(|r| &r.kind) {
@@ -605,7 +630,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
 
     let keys = match app.focus {
-        Focus::List => "j/k move · h/l collapse/expand · enter detail · t tree/flat · f filter · b branches · J/K scroll · r rescan · esc/ctrl-c quit",
+        Focus::List => "j/k move · h/l collapse/expand · z fold all · enter detail · t tree/flat · f filter · b branches · r rescan · esc/ctrl-c quit",
         Focus::Detail => "j/k select · enter/l diff · p preview · b branches · J/K scroll · h/esc back",
         Focus::Diff => "j/k scroll · d/u page · n/p next/prev file · g/G top/bottom · h/q/esc back",
     };
