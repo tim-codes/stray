@@ -23,6 +23,39 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Diff for one working-tree file, for the preview pane. `code` is the
+/// two-char status code, `path` the status entry path ("old -> new" for
+/// renames).
+pub fn file_diff(root: &Path, code: &str, path: &str) -> String {
+    // Renames render as "orig -> new"; diff wants the new path.
+    let path = path.split(" -> ").last().unwrap_or(path);
+
+    if code == "??" {
+        // Untracked: diff against /dev/null so the whole file shows as added.
+        // --no-index exits 1 when the files differ, so read stdout directly.
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["diff", "--no-index", "--", "/dev/null", path])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output();
+        return match out {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Err(e) => format!("failed to run git: {e}"),
+        };
+    }
+
+    // HEAD..worktree covers staged and unstaged changes in one view; fall back
+    // for repos with no commits yet.
+    match git(root, &["diff", "HEAD", "--", path]) {
+        Ok(o) if !o.is_empty() => o,
+        Ok(_) => git(root, &["diff", "--", path]).unwrap_or_default(),
+        Err(_) => git(root, &["diff", "--cached", "--", path])
+            .or_else(|_| git(root, &["diff", "--", path]))
+            .unwrap_or_else(|e| e),
+    }
+}
+
 struct HeadInfo {
     head: String,
     detached: bool,
@@ -66,7 +99,10 @@ fn parse_status(text: &str) -> (StatusCounts, HeadInfo) {
             if xy.get(1).is_some_and(|c| *c != '.') {
                 counts.unstaged += 1;
             }
-            let code: String = xy.iter().map(|c| if *c == '.' { ' ' } else { *c }).collect();
+            let code: String = xy
+                .iter()
+                .map(|c| if *c == '.' { ' ' } else { *c })
+                .collect();
             let path = if line.starts_with("1 ") {
                 line.splitn(9, ' ').nth(8).unwrap_or("").to_string()
             } else {
@@ -189,7 +225,11 @@ fn branches(dir: &Path, head: &str, has_remote: bool, errors: &mut Vec<String>) 
         result.push(Branch {
             is_head: name == head,
             name,
-            upstream: if upstream.is_empty() { None } else { Some(upstream) },
+            upstream: if upstream.is_empty() {
+                None
+            } else {
+                Some(upstream)
+            },
             gone,
             ahead,
             behind,
@@ -277,7 +317,11 @@ pub fn collect(found: &Found, scan_root: &Path) -> Repo {
         .strip_prefix(scan_root)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| root.to_string_lossy().into_owned());
-    let name = if name.is_empty() { ".".to_string() } else { name };
+    let name = if name.is_empty() {
+        ".".to_string()
+    } else {
+        name
+    };
 
     let mut repo = Repo {
         root: root.clone(),
@@ -294,6 +338,7 @@ pub fn collect(found: &Found, scan_root: &Path) -> Repo {
         branches: Vec::new(),
         worktrees: Vec::new(),
         errors: Vec::new(),
+        ignored: false,
     };
 
     let bare = kind == RepoKind::Bare;
@@ -339,4 +384,217 @@ pub fn collect(found: &Found, scan_root: &Path) -> Repo {
     }
 
     repo
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // ---- parse_status --------------------------------------------------
+
+    #[test]
+    fn parse_status_branch_header() {
+        let text = "\
+# branch.oid abc123
+# branch.head main
+# branch.upstream origin/main
+# branch.ab +2 -1
+";
+        let (counts, info) = parse_status(text);
+        assert_eq!(info.head, "main");
+        assert!(!info.detached);
+        assert_eq!(info.upstream.as_deref(), Some("origin/main"));
+        assert_eq!(info.ahead, 2);
+        assert_eq!(info.behind, 1);
+        assert_eq!(counts.total(), 0);
+    }
+
+    #[test]
+    fn parse_status_detached_head() {
+        let text = "# branch.head (detached)\n";
+        let (_, info) = parse_status(text);
+        assert!(info.detached);
+        assert_eq!(info.head, "detached");
+    }
+
+    #[test]
+    fn parse_status_changed_entries_staged_and_unstaged() {
+        // "1 " ordinary changed entries: XY sub mH mI mW hH hW path
+        let text = "\
+1 M. N... 100644 100644 100644 aaa bbb staged.txt
+1 .M N... 100644 100644 100644 aaa bbb unstaged.txt
+1 MM N... 100644 100644 100644 aaa bbb both.txt
+";
+        let (counts, _) = parse_status(text);
+        assert_eq!(counts.staged, 2); // staged.txt, both.txt
+        assert_eq!(counts.unstaged, 2); // unstaged.txt, both.txt
+        assert_eq!(counts.entries.len(), 3);
+        assert_eq!(counts.entries[0].code, "M ");
+        assert_eq!(counts.entries[0].path, "staged.txt");
+        assert_eq!(counts.entries[1].code, " M");
+        assert_eq!(counts.entries[1].path, "unstaged.txt");
+        assert_eq!(counts.entries[2].code, "MM");
+        assert_eq!(counts.entries[2].path, "both.txt");
+    }
+
+    #[test]
+    fn parse_status_rename_entry_formats_old_arrow_new() {
+        // "2 " rename/copy entries: XY sub mH mI mW hH hW X<score> path\torigPath
+        let text = "2 R. N... 100644 100644 100644 aaa bbb R100 new.txt\told.txt\n";
+        let (counts, _) = parse_status(text);
+        assert_eq!(counts.staged, 1);
+        assert_eq!(counts.entries.len(), 1);
+        assert_eq!(counts.entries[0].path, "old.txt -> new.txt");
+    }
+
+    #[test]
+    fn parse_status_conflict_entry() {
+        // "u " unmerged entries: XY sub m1 m2 m3 mW h1 h2 h3 path
+        let text = "u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.txt\n";
+        let (counts, _) = parse_status(text);
+        assert_eq!(counts.conflicts, 1);
+        assert_eq!(counts.entries.len(), 1);
+        assert_eq!(counts.entries[0].code, "UU");
+        assert_eq!(counts.entries[0].path, "conflict.txt");
+    }
+
+    #[test]
+    fn parse_status_untracked_entry() {
+        let text = "? new_file.txt\n";
+        let (counts, _) = parse_status(text);
+        assert_eq!(counts.untracked, 1);
+        assert_eq!(counts.entries.len(), 1);
+        assert_eq!(counts.entries[0].code, "??");
+        assert_eq!(counts.entries[0].path, "new_file.txt");
+    }
+
+    #[test]
+    fn parse_status_entry_cap_limits_stored_entries_not_counts() {
+        let mut text = String::new();
+        for i in 0..(ENTRY_CAP + 5) {
+            text.push_str(&format!("? file{i}.txt\n"));
+        }
+        let (counts, _) = parse_status(&text);
+        // The count reflects every entry seen...
+        assert_eq!(counts.untracked, ENTRY_CAP + 5);
+        // ...but stored entries are capped.
+        assert_eq!(counts.entries.len(), ENTRY_CAP);
+    }
+
+    // ---- parse_track ----------------------------------------------------
+
+    #[test]
+    fn parse_track_ahead_and_behind() {
+        assert_eq!(parse_track("[ahead 2, behind 1]"), (2, 1, false));
+    }
+
+    #[test]
+    fn parse_track_ahead_only() {
+        assert_eq!(parse_track("[ahead 3]"), (3, 0, false));
+    }
+
+    #[test]
+    fn parse_track_behind_only() {
+        assert_eq!(parse_track("[behind 5]"), (0, 5, false));
+    }
+
+    #[test]
+    fn parse_track_gone() {
+        assert_eq!(parse_track("[gone]"), (0, 0, true));
+    }
+
+    #[test]
+    fn parse_track_empty_is_up_to_date() {
+        assert_eq!(parse_track(""), (0, 0, false));
+    }
+
+    // ---- file_diff (integration, real temp git repos) -------------------
+
+    /// Creates a unique temp dir and initializes a git repo with a local
+    /// user identity so commits work without touching global config.
+    fn temp_repo(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("stray-test-{tag}-{pid}-{n}-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("create temp repo dir");
+        git(&dir, &["init", "-q"]).expect("git init");
+        git(&dir, &["config", "user.email", "test@example.com"]).expect("config email");
+        git(&dir, &["config", "user.name", "Test"]).expect("config name");
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_diff_modified_tracked_file_combines_staged_and_unstaged() {
+        let root = temp_repo("modified");
+
+        std::fs::write(root.join("file.txt"), "a\n").unwrap();
+        git(&root, &["add", "file.txt"]).unwrap();
+        git(&root, &["commit", "-q", "-m", "init"]).unwrap();
+
+        // Stage one change...
+        std::fs::write(root.join("file.txt"), "a\nb\n").unwrap();
+        git(&root, &["add", "file.txt"]).unwrap();
+        // ...then leave a further change unstaged.
+        std::fs::write(root.join("file.txt"), "a\nb\nc\n").unwrap();
+
+        let diff = file_diff(&root, "MM", "file.txt");
+        assert!(
+            diff.contains("+b"),
+            "diff should include staged change:\n{diff}"
+        );
+        assert!(
+            diff.contains("+c"),
+            "diff should include unstaged change:\n{diff}"
+        );
+
+        cleanup(&root);
+    }
+
+    #[test]
+    fn file_diff_untracked_file_shows_all_added_against_dev_null() {
+        let root = temp_repo("untracked");
+
+        // Repo needs at least one commit so HEAD exists, though file_diff's
+        // "??" path never touches HEAD.
+        std::fs::write(root.join("committed.txt"), "x\n").unwrap();
+        git(&root, &["add", "committed.txt"]).unwrap();
+        git(&root, &["commit", "-q", "-m", "init"]).unwrap();
+
+        std::fs::write(root.join("new.txt"), "hello\nworld\n").unwrap();
+
+        let diff = file_diff(&root, "??", "new.txt");
+        assert!(diff.contains("/dev/null"), "diff:\n{diff}");
+        assert!(diff.contains("+hello"), "diff:\n{diff}");
+        assert!(diff.contains("+world"), "diff:\n{diff}");
+
+        cleanup(&root);
+    }
+
+    #[test]
+    fn file_diff_rename_uses_new_path_from_arrow_notation() {
+        let root = temp_repo("rename");
+
+        std::fs::write(root.join("old.txt"), "hello\n").unwrap();
+        git(&root, &["add", "old.txt"]).unwrap();
+        git(&root, &["commit", "-q", "-m", "init"]).unwrap();
+        git(&root, &["mv", "old.txt", "new.txt"]).unwrap();
+
+        // Status entry path is formatted "old -> new"; file_diff should
+        // extract "new.txt" and diff against it.
+        let diff = file_diff(&root, "R.", "old.txt -> new.txt");
+        assert!(diff.contains("new.txt"), "diff:\n{diff}");
+        assert!(diff.contains("+hello"), "diff:\n{diff}");
+
+        cleanup(&root);
+    }
 }

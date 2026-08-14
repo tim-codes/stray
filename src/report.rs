@@ -37,7 +37,8 @@ pub fn print(root: &Path, repos: &[Repo], show_all: bool) -> bool {
     let p = Paint {
         on: std::io::stdout().is_terminal(),
     };
-    let attention: Vec<&Repo> = repos.iter().filter(|r| r.needs_attention()).collect();
+    let repos: Vec<&Repo> = repos.iter().filter(|r| !r.ignored).collect();
+    let attention: Vec<&&Repo> = repos.iter().filter(|r| r.needs_attention()).collect();
     let clean = repos.len() - attention.len();
 
     println!(
@@ -52,7 +53,8 @@ pub fn print(root: &Path, repos: &[Repo], show_all: bool) -> bool {
     );
     println!();
 
-    for repo in repos {
+    let has_attention = !attention.is_empty();
+    for repo in &repos {
         if !repo.needs_attention() && !show_all {
             continue;
         }
@@ -60,9 +62,12 @@ pub fn print(root: &Path, repos: &[Repo], show_all: bool) -> bool {
     }
 
     if !show_all && clean > 0 {
-        println!("{}", p.dim(&format!("… and {clean} clean repos (--all to list)")));
+        println!(
+            "{}",
+            p.dim(&format!("… and {clean} clean repos (--all to list)"))
+        );
     }
-    !attention.is_empty()
+    has_attention
 }
 
 fn print_repo(p: &Paint, repo: &Repo) {
@@ -74,9 +79,10 @@ fn print_repo(p: &Paint, repo: &Repo) {
     let kind = match &repo.kind {
         RepoKind::Bare => p.dim(" (bare)"),
         RepoKind::Submodule => p.dim(" (submodule)"),
-        RepoKind::OrphanWorktree { main } => {
-            p.dim(&format!(" (worktree of {})", crate::model::display_path(main)))
-        }
+        RepoKind::OrphanWorktree { main } => p.dim(&format!(
+            " (worktree of {})",
+            crate::model::display_path(main)
+        )),
         RepoKind::Normal => String::new(),
     };
     let head = if repo.detached {
@@ -84,7 +90,11 @@ fn print_repo(p: &Paint, repo: &Repo) {
     } else {
         repo.head.clone()
     };
-    println!("{marker} {}{kind}  {head}  {}", p.bold(&repo.name), p.dim(&repo.summary()));
+    println!(
+        "{marker} {}{kind}  {head}  {}",
+        p.bold(&repo.name),
+        p.dim(&repo.summary())
+    );
 
     let s = &repo.status;
     if s.total() > 0 {
@@ -112,7 +122,10 @@ fn print_repo(p: &Paint, repo: &Repo) {
             println!("      {code} {}", e.path);
         }
         if s.entries.len() > 15 {
-            println!("{}", p.dim(&format!("      … and {} more", s.entries.len() - 15)));
+            println!(
+                "{}",
+                p.dim(&format!("      … and {} more", s.entries.len() - 15))
+            );
         }
     }
 
@@ -150,7 +163,12 @@ fn print_repo(p: &Paint, repo: &Repo) {
         } else {
             p.green("clean")
         };
-        println!("    worktree {} [{}] {}", crate::model::display_path(&w.path), branch, state);
+        println!(
+            "    worktree {} [{}] {}",
+            crate::model::display_path(&w.path),
+            branch,
+            state
+        );
     }
 
     for e in &repo.errors {

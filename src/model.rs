@@ -18,7 +18,9 @@ pub enum RepoKind {
     Bare,
     Submodule,
     /// A worktree checkout whose main repo lives outside the scanned root.
-    OrphanWorktree { main: PathBuf },
+    OrphanWorktree {
+        main: PathBuf,
+    },
 }
 
 /// One changed path, `git status -s` style: a 2-char XY code plus path
@@ -107,6 +109,8 @@ pub struct Repo {
     pub branches: Vec<Branch>,
     pub worktrees: Vec<Worktree>,
     pub errors: Vec<String>,
+    /// Matched by a ~/.strayignore entry; hidden unless toggled visible.
+    pub ignored: bool,
 }
 
 impl Repo {
@@ -168,5 +172,157 @@ impl Repo {
             parts.push("errors".to_string());
         }
         parts.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_branch() -> Branch {
+        Branch {
+            name: "main".to_string(),
+            is_head: true,
+            upstream: Some("origin/main".to_string()),
+            gone: false,
+            ahead: 0,
+            behind: 0,
+            unpushed: 0,
+            unpushed_capped: false,
+            commits: Vec::new(),
+            committer_unix: 0,
+            age: String::new(),
+            subject: String::new(),
+        }
+    }
+
+    fn base_repo() -> Repo {
+        Repo {
+            root: PathBuf::from("/tmp/repo"),
+            name: "repo".to_string(),
+            kind: RepoKind::Normal,
+            head: "main".to_string(),
+            detached: false,
+            upstream: Some("origin/main".to_string()),
+            ahead: 0,
+            behind: 0,
+            has_remote: true,
+            status: StatusCounts::default(),
+            stashes: 0,
+            branches: Vec::new(),
+            worktrees: Vec::new(),
+            errors: Vec::new(),
+            ignored: false,
+        }
+    }
+
+    // ---- Branch::outstanding ---------------------------------------
+
+    #[test]
+    fn branch_clean_and_synced_is_not_outstanding() {
+        assert!(!base_branch().outstanding());
+    }
+
+    #[test]
+    fn branch_with_unpushed_commits_is_outstanding() {
+        let mut b = base_branch();
+        b.unpushed = 1;
+        assert!(b.outstanding());
+    }
+
+    #[test]
+    fn branch_with_no_upstream_is_outstanding() {
+        let mut b = base_branch();
+        b.upstream = None;
+        assert!(b.outstanding());
+    }
+
+    #[test]
+    fn branch_gone_is_outstanding() {
+        let mut b = base_branch();
+        b.gone = true;
+        assert!(b.outstanding());
+    }
+
+    #[test]
+    fn branch_ahead_or_behind_is_outstanding() {
+        let mut b = base_branch();
+        b.ahead = 1;
+        assert!(b.outstanding());
+
+        let mut b = base_branch();
+        b.behind = 1;
+        assert!(b.outstanding());
+    }
+
+    // ---- Branch::unpushed_display -----------------------------------
+
+    #[test]
+    fn unpushed_display_uncapped() {
+        let mut b = base_branch();
+        b.unpushed = 42;
+        b.unpushed_capped = false;
+        assert_eq!(b.unpushed_display(), "42");
+    }
+
+    #[test]
+    fn unpushed_display_capped_appends_plus() {
+        let mut b = base_branch();
+        b.unpushed = 1000;
+        b.unpushed_capped = true;
+        assert_eq!(b.unpushed_display(), "1000+");
+    }
+
+    // ---- Repo::needs_attention ---------------------------------------
+
+    #[test]
+    fn clean_repo_does_not_need_attention() {
+        assert!(!base_repo().needs_attention());
+    }
+
+    #[test]
+    fn dirty_status_needs_attention() {
+        let mut r = base_repo();
+        r.status.staged = 1;
+        assert!(r.needs_attention());
+    }
+
+    #[test]
+    fn unpushed_branch_needs_attention() {
+        let mut r = base_repo();
+        let mut b = base_branch();
+        b.unpushed = 1;
+        r.branches.push(b);
+        assert!(r.needs_attention());
+    }
+
+    #[test]
+    fn stashes_need_attention() {
+        let mut r = base_repo();
+        r.stashes = 1;
+        assert!(r.needs_attention());
+    }
+
+    #[test]
+    fn errors_need_attention() {
+        let mut r = base_repo();
+        r.errors.push("boom".to_string());
+        assert!(r.needs_attention());
+    }
+
+    #[test]
+    fn no_remote_with_branches_needs_attention() {
+        let mut r = base_repo();
+        r.has_remote = false;
+        r.branches.push(base_branch());
+        assert!(r.needs_attention());
+    }
+
+    #[test]
+    fn no_remote_without_branches_does_not_need_attention() {
+        let mut r = base_repo();
+        r.has_remote = false;
+        assert!(!r.no_remote());
+        assert!(!r.needs_attention());
     }
 }

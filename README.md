@@ -47,8 +47,11 @@ has no stray work on it before you walk away.
 - The detail pane shows the working tree as a `git status -sb` style file list
   (`## main...origin/main [ahead 1]` plus ` M path` lines).
 - Press `Enter` (or `l`) on a repo to **step into the detail pane**: `j`/`k`
-  then moves between branches, expanding the selected branch to list its
-  actual unpushed commits.
+  then moves between working-tree files and branches. A selected branch
+  expands to list its actual unpushed commits; `Enter` (or `l`) on a file
+  opens a **full-width diff preview** (staged + unstaged vs `HEAD`;
+  untracked files show as all-new), scrollable with `j`/`k`, `d`/`u`,
+  `g`/`G` — `h`/`Esc` goes back.
 - Branches shown default to **outstanding only** (unpushed, no/gone upstream,
   ahead/behind — the current branch is always shown); press `b` to toggle
   listing all branches. The header shows which mode you're in ("3 of 4").
@@ -67,7 +70,18 @@ stray ~/dev      # scan a specific directory
 stray --plain    # non-interactive report (also used when stdout isn't a TTY)
 stray --plain --all   # include clean repos in the report
 stray --depth 4  # limit how deep to look for repos (default 8)
+stray --ignore exxo/picnic-bkp    # add a path to ~/.strayignore
+stray --unignore exxo/picnic-bkp  # remove it again
 ```
+
+## Ignoring repos
+
+`~/.strayignore` holds one path per line (`#` for comments). An entry hides a
+repo when it equals — or is a parent directory of — the repo's absolute path
+(entries starting with `/` or `~`) or its path relative to the scan root.
+Manage it with `--ignore`/`--unignore`, by pressing `i` on a repo or
+directory in the TUI, or by editing the file. Ignored repos are excluded
+from counts and the plain report; press `I` in the TUI to reveal them.
 
 Set `STRAY_ROOT` so plain `stray` always checks your code directory:
 
@@ -85,17 +99,22 @@ works in scripts and shell prompts.
 
 | Key | Action |
 | --- | --- |
-| `j`/`k`, arrows | select repo (or branch, when the detail pane is focused) |
-| `Enter` / `l` | focus the detail pane; on a directory: expand/toggle |
-| `h` / `Esc` | back to the repo list; on an expanded directory: collapse |
+| `j`/`k`, arrows | select repo (or file/branch, when the detail pane is focused) |
+| `Enter` / `l` | focus the detail pane; on a directory: expand/toggle; on a file: diff preview |
+| `h` / `Esc` | back out (diff → detail → repo list); on an expanded directory: collapse |
 | `t` | tree view ↔ flat attention-first list |
+| `z` | collapse/expand all directories |
 | `f` | toggle all repos ↔ attention only |
+| `p` | toggle the inline diff preview (detail pane) / prev file (diff view) |
+| `n` | next file's diff (diff view) |
+| `i` | ignore/un-ignore the selected repo or directory (writes `~/.strayignore`) |
+| `I` | show/hide ignored repos |
 | `b` | toggle all branches ↔ outstanding branches in the detail pane |
 | `Space` | collapse/expand directory |
 | `J`/`K` | scroll detail pane |
 | `g`/`G` | jump to first/last repo |
 | `r` | rescan |
-| `q` | quit (`Esc` also quits from the repo list) |
+| `Ctrl-C` | quit (`Esc` also quits from the repo list) |
 
 ## Notes
 
