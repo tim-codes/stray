@@ -1,6 +1,6 @@
 [package]
 name = "stray"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "TUI inventory of your git repos: dirty files, unpushed commits, stray branches, worktrees and stashes"
 license = "MIT"
